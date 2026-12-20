@@ -88,9 +88,9 @@ How the parts connect:
 ## 5. Strategies, discovery and promotion gates
 
 **Starter strategies.** These are sized for capital under ₹5 lakh and are listed in build order:
-1. **NIFTY weekly iron condor.** A four-leg option position with a known, capped maximum loss.
-2. **Index breakout via debit spreads** on NIFTY or BANKNIFTY. The most you can lose is the premium paid.
-3. **Mini gold futures trend.** GOLDPETAL and GOLDGUINEA futures, using an ATR breakout with an ATR trailing stop. The number of lots grows with equity, within the 1% gap-stress rule per trade. Liquidity has to be checked before this goes live. This is the owner's chosen aggressive-but-capped growth engine.
+1. **Mini gold futures trend (build first).** GOLDPETAL and GOLDGUINEA futures, using an ATR breakout with an ATR trailing stop. The number of lots grows with equity, within the 1% gap-stress rule per trade. Liquidity has to be checked before this goes live. This is the owner's chosen aggressive-but-capped growth engine.
+2. **NIFTY weekly iron condor.** A four-leg option position with a known, capped maximum loss. At ₹1 lakh most condors fail the 1% check, so it trades only once capital allows.
+3. **Index breakout via debit spreads** on NIFTY or BANKNIFTY. The most you can lose is the premium paid.
 
 **Discovery engine.** It keeps a library of strategy families:
 - trend
@@ -217,7 +217,7 @@ At 08:45 IST the bot sends a push notification with the broker's official login 
 1. Repo skeleton, CI (lint, tests, gitleaks), docs.
 2. Broker client, risk engine, tests.
 3. Data layer: history, option-chain recorder (start recording early), simulated option pricer.
-4. Strategy 1 (iron condor) and its backtest.
+4. Strategy 1 (mini gold futures trend) and its backtest.
 5. Scheduler, one-tap login, alerts, Oracle VPS + Cloudflare deployment, paper trading starts.
 6. Dashboard PWA and heartbeat Worker.
 7. Supervisor.

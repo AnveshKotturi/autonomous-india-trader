@@ -28,11 +28,11 @@ These come from the spec and apply to every task:
 | Plan | Contents (spec §14 step) |
 |---|---|
 | 02 Data | broker history, Upstox option-chain recorder, India VIX, Black-Scholes simulated option pricer (step 3) |
-| 03 Strategy 1 | NIFTY iron condor, its vectorbt backtest, results committed (step 4) |
+| 03 Strategy 1 | Mini gold futures trend (GOLDPETAL/GOLDGUINEA), vectorbt backtest, results committed (step 4) |
 | 04 Runtime + deploy | scheduler/market calendar, one-tap login, push alerts, Oracle VPS, cloudflared, systemd, paper trading starts (step 5) |
 | 05 Dashboard | PWA, live order stream over SSE, Pause/Kill buttons, Cloudflare Worker heartbeat (step 6) |
 | 06 Supervisor | Claude, de-risk-only tool set (step 7) |
-| 07 Discovery + strategies 2–3 | strategy-family library, ranking, deflated Sharpe, debit spreads, mini gold futures (step 8) |
+| 07 Discovery + strategies 2–3 | strategy-family library, ranking, deflated Sharpe, iron condor, debit spreads (step 8) |
 | 08 Go-live runbook | checklist and manual-exit runbook (step 9) |
 | 09 Crypto runtime | 24/7 scheduling, rolling 24h risk day, crypto strategies in discovery. The adapter itself is in this plan (Task 9). |
 
