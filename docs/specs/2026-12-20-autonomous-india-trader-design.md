@@ -221,6 +221,10 @@ At 08:45 IST the bot sends a push notification with the broker's official login 
 7. Supervisor.
 8. Discovery engine. Strategies 2 and 3.
 9. Go-live checklist runbook.
+10. **Phase 2: crypto.** Add a ccxt broker adapter (Delta Exchange India, an FIU-registered exchange with INR-settled futures and options, or a testnet for paper trading). It feeds the same risk engine and discovery engine.
+    - Daily limits use a rolling 24-hour day, because crypto trades 24/7.
+    - Perpetual futures fall under the same gap-stress rule.
+    - Tax notes (30% flat on gains, 1% TDS, no loss set-off) are documented. Check them with a CA.
 
 ## 15. Stress Test Results
 
@@ -240,6 +244,8 @@ The strategies changed from futures-first to options-spread-first. Added: the di
 
 - **Futures at ₹1 lakh:** mini gold futures, within the existing limits. The owner declined to raise the limits. See [`docs/research/capital-growth-math.md`](../research/capital-growth-math.md) for the doubling-time math.
 - **Live view:** streamed to the phone in under 1 second, with Kill and Pause on every screen. The nanosecond request was explained as infeasible.
+
+- **Market scope:** unrestricted by design (any market, via adapters). Crypto is Phase 2, after the India core.
 
 ### Deferred
 - Paid historical F&O data, if real chains are needed sooner.
