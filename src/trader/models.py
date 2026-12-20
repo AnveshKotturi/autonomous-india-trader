@@ -24,7 +24,7 @@ class OrderGroup(BaseModel):
     model_config = _STRICT
 
     strategy: str
-    legs: list[Leg]
+    legs: tuple[Leg, ...]  # tuple so frozen is deep: legs cannot be appended after the check
     stop_distance: float | None = None  # price units, futures only
     atr: float | None = None  # price units, futures only
     defined_max_loss_inr: float | None = None  # option structures
@@ -36,4 +36,4 @@ class RiskDecision(BaseModel):
     model_config = _STRICT
 
     allowed: bool
-    reasons: list[str] = []
+    reasons: tuple[str, ...] = ()

@@ -57,11 +57,21 @@ def save_state(state: RiskState, path: Path) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
-    with tmp.open("w", encoding="utf-8") as f:
-        f.write(json.dumps(asdict(state)))
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)  # atomic on the same filesystem
+    try:
+        with tmp.open("w", encoding="utf-8") as f:
+            f.write(json.dumps(asdict(state)))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)  # atomic on the same filesystem
+    except BaseException:
+        tmp.unlink(missing_ok=True)  # never leave a half-written temp file behind
+        raise
+    if os.name != "nt":  # make the rename itself durable; Windows cannot fsync a directory
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
 
 
 def _parse_state(raw: object) -> RiskState:
@@ -86,6 +96,6 @@ def load_state(path: Path, capital_inr: float) -> RiskState:
     """Fail closed: anything missing, unreadable or invalid starts halted until the owner resets."""
     try:
         return _parse_state(json.loads(Path(path).read_text(encoding="utf-8")))
-    except (OSError, ValueError, TypeError):
+    except Exception:  # noqa: BLE001  (e.g. RecursionError, MemoryError: any failure halts)
         return RiskState(equity_peak=capital_inr, day_start_equity=capital_inr,
                          equity=capital_inr, halted=True)

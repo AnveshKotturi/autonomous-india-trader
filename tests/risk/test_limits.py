@@ -139,3 +139,36 @@ def test_valid_unhalted_state_loads_unhalted(tmp_path):
     p = tmp_path / "s.json"
     p.write_text(json.dumps({"equity_peak": 2, "day_start_equity": 1, "equity": 1}), encoding="utf-8")
     assert load_state(p, 100000).halted is False
+
+
+def test_deeply_nested_json_fails_closed(tmp_path):
+    # json.loads raises RecursionError here, which is not a ValueError.
+    p = tmp_path / "s.json"
+    p.write_text("[" * 100000, encoding="utf-8")
+    st = load_state(p, 100000)
+    assert st.halted is True and st.equity == 100000
+
+
+def test_any_parse_error_fails_closed(tmp_path, monkeypatch):
+    p = tmp_path / "s.json"
+    p.write_text("{}", encoding="utf-8")
+
+    def boom(*_a, **_k):
+        raise MemoryError
+
+    monkeypatch.setattr("trader.risk.limits.json.loads", boom)
+    assert load_state(p, 100000).halted is True
+
+
+def test_failed_replace_removes_temp_file_and_reraises(tmp_path, monkeypatch):
+    p = tmp_path / "risk_state.json"
+    save_state(s(95000), p)
+
+    def fail_replace(*_a, **_k):
+        raise OSError("disk gone")
+
+    monkeypatch.setattr("trader.risk.limits.os.replace", fail_replace)
+    with pytest.raises(OSError, match="disk gone"):
+        save_state(s(90000), p)
+    assert not list(tmp_path.glob("*.tmp"))
+    assert load_state(p, 100000).equity == 95000  # old state untouched
