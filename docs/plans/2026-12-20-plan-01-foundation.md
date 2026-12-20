@@ -1064,12 +1064,13 @@ class OpenAlgoClient:
 - Produces:
   - `OrderRouter(cfg, instruments, state, killswitch, throttle, client, margin_used=lambda: 0.0, clock=time.time, max_equity_age_s=10.0)`
   - `.submit(group: OrderGroup, *, product: str, pricetype: str) -> RouteResult`
-  - `RouteResult(sent: bool, order_ids: list[str], reasons: list[str])`
+  - `RouteResult(sent: bool, order_ids: list[str], reasons: list[str], unwound: list[str], unwind_failed: list[str])`
 
 **Acceptance Criteria:**
 - Checks run in this order: kill switch → equity freshness (if `state.equity_ts` is None or older than `max_equity_age_s`, reject with `stale_equity`) → `evaluate()` (state must be OK) → `check()` → throttle per leg → client.
 - Any failure returns `sent=False` with reasons, and the client is **never called**.
-- BUY legs are sent before SELL legs, so a hedge exists before the short leg. If any leg errors, the router stops sending, engages the kill switch with `leg_failure`, and returns the order ids already sent so that the reconciliation in Plan 04 can unwind them.
+- BUY legs are sent before SELL legs, so a hedge exists before the short leg. If any leg errors, the router stops sending and engages the kill switch with `leg_failure`. It then **immediately unwinds**: for each leg already sent, in reverse order, it sends the opposite side, throttled but without pre-trade checks, since closing only reduces risk. The ids of the closing orders go in `unwound`, and the symbols of any that fail go in `unwind_failed`, which drives an alert.
+- `sent=True` means the broker **accepted** the orders, not that they **filled**. Plan 04 tracks fills against the broker order book.
 - The test `test_no_bypass.py` fails if any module outside `trader/router.py` and `trader/broker/` calls `place_order`.
 
 - [ ] **Step 1: Failing tests `tests/test_router.py`**
@@ -1089,10 +1090,11 @@ INST = {"NIFTY": Instrument(symbol="NIFTY", exchange="NFO", kind="OPT", lot_size
 
 class FakeClient:
     def __init__(self, fail_on=None):
-        self.calls, self.fail_on = [], fail_on
+        self.calls, self.fail_on, self.attempts = [], fail_on, 0
 
     def place_order(self, leg, **kw):
-        if self.fail_on == len(self.calls):
+        n, self.attempts = self.attempts, self.attempts + 1
+        if n == self.fail_on:
             raise RuntimeError("boom")
         self.calls.append(leg.side)
         return str(len(self.calls))
@@ -1153,6 +1155,8 @@ def test_leg_failure_engages_kill(tmp_path):
     rt = router(tmp_path, c)
     r = rt.submit(GROUP, product="NRML", pricetype="MARKET")
     assert not r.sent and r.order_ids == ["1"] and rt.killswitch.is_engaged()
+    # BUY went out, SELL failed, then the BUY was closed with an opposite SELL
+    assert c.calls == ["BUY", "SELL"] and r.unwound == ["2"] and r.unwind_failed == []
 ```
 
 `tests/test_no_bypass.py`:
@@ -1190,6 +1194,8 @@ class RouteResult:
     sent: bool
     order_ids: list[str] = field(default_factory=list)
     reasons: list[str] = field(default_factory=list)
+    unwound: list[str] = field(default_factory=list)
+    unwind_failed: list[str] = field(default_factory=list)
 
 
 class OrderRouter:
@@ -1216,6 +1222,7 @@ class OrderRouter:
             return RouteResult(False, reasons=decision.reasons)
 
         ids: list[str] = []
+        sent_legs = []
         for leg in sorted(group.legs, key=lambda x: x.side != "BUY"):
             qty = leg.lots * self.instruments[leg.symbol].lot_size
             qty = int(qty) if float(qty).is_integer() else qty  # whole lots for NSE/MCX
@@ -1224,10 +1231,28 @@ class OrderRouter:
                 ids.append(self.client.place_order(
                     leg, strategy=group.strategy, product=product,
                     pricetype=pricetype, quantity=qty))
+                sent_legs.append((leg, qty))
             except Exception:
                 self.killswitch.engage("leg_failure")
-                return RouteResult(False, order_ids=ids, reasons=["leg_failure"])
+                unwound, failed = self._unwind(sent_legs, group.strategy, product)
+                return RouteResult(False, order_ids=ids, reasons=["leg_failure"],
+                                   unwound=unwound, unwind_failed=failed)
         return RouteResult(True, order_ids=ids)
+
+    def _unwind(self, sent_legs, strategy, product):
+        """Close legs already sent, newest first. Risk-reducing, so no pre-trade check."""
+        unwound, failed = [], []
+        for leg, qty in reversed(sent_legs):
+            opposite = leg.model_copy(update={"side": "SELL" if leg.side == "BUY" else "BUY",
+                                              "price": None})
+            self.throttle.acquire()
+            try:
+                unwound.append(self.client.place_order(
+                    opposite, strategy=f"{strategy}:unwind", product=product,
+                    pricetype="MARKET", quantity=qty))
+            except Exception:
+                failed.append(leg.symbol)
+        return unwound, failed
 ```
 
 - [ ] **Step 4: Run everything.** `uv run pytest -q && uv run ruff check .` should all pass.
@@ -1385,7 +1410,7 @@ def make_crypto_client(env: Mapping[str, str] = os.environ, live: bool = False) 
 | §6 kill switch | 5 |
 | §2/§7 ≤ 2 orders/sec | 6 |
 | §3 only `broker/` talks to OpenAlgo; live-mode double lock | 7 |
-| §3 every order passes `risk/`, no bypass; §7 leg-failure handling and stale-data block | 8 |
+| §3 every order passes `risk/`, no bypass; §7 leg-failure immediate unwind and stale-data block | 8 |
 | §14.10 crypto in phase one: adapter, testnet, live guard | 9 (24/7 runtime in Plan 09) |
 
 Everything else in the spec is assigned to Plans 02–09 in the table at the top. Nothing is dropped.
