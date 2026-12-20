@@ -11,7 +11,9 @@ Self-hosted, autonomous trading system for **MCX gold futures** and **NSE index 
 - Rule-based strategies generate signals.
 - A hard-coded **risk engine** (2%/day loss stop, 10% drawdown halt, no naked option selling) approves or blocks every order.
 - An AI **supervisor** (Claude) picks the active strategy and can pause/stop — it **cannot place orders**.
-- Runs on a Mumbai VPS with a static IP (SEBI requirement).
+- Strategies are found by a **discovery engine** that ranks by risk-adjusted return; nothing goes live without backtest → 4-week paper → 1-lot gates.
+- Installable **mobile dashboard** (PWA): live P&L, positions, risk gauges, push alerts, Pause/Kill only.
+- Runs on a Mumbai VPS with a static IP (SEBI requirement). **Free for testing** (Oracle Always Free, Upstox data, Cloudflare); Zerodha live data costs ₹500/month only when going live.
 
 ## Read first
 
