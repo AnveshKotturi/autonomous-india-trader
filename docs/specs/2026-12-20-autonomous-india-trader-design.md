@@ -120,7 +120,7 @@ It backtests variants automatically and ranks them by **risk-adjusted return** (
 
 ## 6. Risk engine (hard limits in code, in `config/risk.yaml`)
 
-- **Daily loss:** at 2% of capital, close everything and stop for the day.
+- **Daily loss:** at 2% of the day's starting equity, close everything and stop for the day. The limit grows and shrinks with the account.
 - **Drawdown:** at 10% from peak, halt until the owner resets it manually.
 - **Banned outright:** naked option selling, martingale, averaging down, and anything outside the allow-list.
 - **Per-trade worst case of 1% or less, including a gap stress.** A gap stress assumes price jumps 3× ATR (average true range, a measure of typical price movement) straight past the stop. Any trade that fails this check is rejected, even at 1 lot.

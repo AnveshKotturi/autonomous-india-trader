@@ -13,7 +13,7 @@ Spec: [`docs/specs/2026-12-20-autonomous-india-trader-design.md`](../specs/2026-
 ## Global Constraints
 
 These come from the spec and apply to every task:
-- Daily loss ≥ **2%** of capital: close everything and stop for the day.
+- Daily loss ≥ **2%** of the day's starting equity: close everything and stop for the day.
 - Drawdown ≥ **10%** from peak: halt until the owner resets it manually.
 - Worst-case loss per trade ≤ **1%** of capital. Worst case assumes price jumps **3× ATR** past the stop. A trade that fails this check is rejected, even at 1 lot.
 - **No naked option selling. No martingale or averaging down.**
@@ -386,7 +386,7 @@ Plan 02 has a task that fetches the current lot sizes from the broker instrument
   - `load_state(path: Path, capital_inr: float) -> RiskState`: **fail-closed**. A missing or corrupt file returns a state with `halted=True`, so trading cannot resume until the owner resets it.
 
 **Acceptance Criteria:**
-- A daily loss at exactly 2% of capital returns `DAY_STOP`.
+- A daily loss at exactly 2% of **day-start equity** returns `DAY_STOP`, so the limit scales with the account.
 - A drawdown at exactly 10% from peak returns `HALT`, and `halted` stays true across `new_day()`.
 - Only `owner_reset_halt` clears `halted`.
 - A new equity high raises `equity_peak`.
@@ -512,7 +512,7 @@ def evaluate(state: RiskState, cfg: RiskConfig) -> LimitStatus:
     if state.halted or drawdown_pct >= cfg.max_drawdown_pct:
         state.halted = True
         return "HALT"
-    day_loss_pct = (state.day_start_equity - state.equity) / cfg.capital_inr * 100
+    day_loss_pct = (state.day_start_equity - state.equity) / state.day_start_equity * 100
     if state.day_stopped or day_loss_pct >= cfg.max_daily_loss_pct:
         state.day_stopped = True
         return "DAY_STOP"
@@ -1322,7 +1322,7 @@ def make_crypto_client(env: Mapping[str, str] = os.environ, live: bool = False) 
 |---|---|
 | §11 secrets, gitleaks, push protection, Dependabot, pinned deps | 1 |
 | §6 limits that may only tighten; live off by default | 2, 7 |
-| §6 daily 2% stop and 10% drawdown halt with owner reset; fail-closed state persistence | 3 |
+| §6 daily 2% stop (of day-start equity) and 10% drawdown halt with owner reset; fail-closed state persistence | 3 |
 | §6 1% per-trade worst case, 3× ATR gap, capital gating, naked-short ban, no averaging down, margin cap, max lots | 4 |
 | §6 kill switch | 5 |
 | §2/§7 ≤ 2 orders/sec | 6 |
