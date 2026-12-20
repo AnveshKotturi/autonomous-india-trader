@@ -571,7 +571,7 @@ def load_state(path: Path, capital_inr: float) -> RiskState:
 - Legs it cannot compute are rejected with `unverifiable_option_risk`: a missing strike or expiry, mixed expiries (calendars come later), net short calls (unbounded) or an unknown symbol.
 - `is_add_to_loser=True` is rejected with `averaging_down_banned`.
 - margin_used + margin_required > max_margin_pct of equity is rejected with `margin_cap`.
-- Lots above `max_lots[symbol]` are rejected with `max_lots`.
+- Lots above `max_lots[symbol]` are rejected with `max_lots`. A symbol missing from `max_lots` is capped at 1 lot (fail-closed, never unlimited).
 - An unknown symbol is rejected with `unknown_instrument`.
 - If `state.halted` or `state.day_stopped`, the group is rejected with `trading_stopped`.
 - All failing reasons are reported together, not just the first one.
@@ -758,7 +758,7 @@ def check(group: OrderGroup, cfg: RiskConfig, instruments: dict[str, Instrument]
         if inst is None:
             reasons.append("unknown_instrument")
             continue
-        if leg.lots > cfg.max_lots.get(leg.symbol, leg.lots):
+        if leg.lots > cfg.max_lots.get(leg.symbol, 1):
             reasons.append("max_lots")
         if inst.kind == "FUT":
             if group.stop_distance is None or group.atr is None:
