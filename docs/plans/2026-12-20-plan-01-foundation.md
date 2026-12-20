@@ -377,7 +377,7 @@ Plan 02 has a task that fetches the current lot sizes from the broker instrument
   - `OrderGroup(strategy: str, legs: list[Leg], stop_distance: float | None = None, atr: float | None = None, defined_max_loss_inr: float | None = None, margin_required_inr: float = 0, is_add_to_loser: bool = False)`
   - `RiskDecision(allowed: bool, reasons: list[str])`
 - Produces from `limits.py`:
-  - `RiskState(equity_peak: float, day_start_equity: float, equity: float, halted: bool = False, day_stopped: bool = False)`
+  - `RiskState(equity_peak: float, day_start_equity: float, equity: float, halted: bool = False, day_stopped: bool = False, equity_ts: float | None = None)`. `equity_ts` is the epoch-seconds time of the last equity reading.
   - `LimitStatus = Literal["OK","DAY_STOP","HALT"]`
   - `evaluate(state: RiskState, cfg: RiskConfig) -> LimitStatus`, which also updates `state.equity_peak`, `state.day_stopped` and `state.halted`
   - `new_day(state) -> None`, which resets `day_stopped` and `day_start_equity` but **never** `halted`
@@ -503,6 +503,7 @@ class RiskState:
     equity: float
     halted: bool = False
     day_stopped: bool = False
+    equity_ts: float | None = None  # epoch seconds of last equity reading
 
 
 def evaluate(state: RiskState, cfg: RiskConfig) -> LimitStatus:
@@ -1003,12 +1004,12 @@ class OpenAlgoClient:
 **Interfaces:**
 - Consumes: `check`, `evaluate`, `RiskState`, `KillSwitch`, `Throttle`, `OpenAlgoClient`, `Instrument`, `RiskConfig`.
 - Produces:
-  - `OrderRouter(cfg, instruments, state, killswitch, throttle, client, margin_used=lambda: 0.0)`
+  - `OrderRouter(cfg, instruments, state, killswitch, throttle, client, margin_used=lambda: 0.0, clock=time.time, max_equity_age_s=10.0)`
   - `.submit(group: OrderGroup, *, product: str, pricetype: str) -> RouteResult`
   - `RouteResult(sent: bool, order_ids: list[str], reasons: list[str])`
 
 **Acceptance Criteria:**
-- Checks run in this order: kill switch → `evaluate()` (state must be OK) → `check()` → throttle per leg → client.
+- Checks run in this order: kill switch → equity freshness (if `state.equity_ts` is None or older than `max_equity_age_s`, reject with `stale_equity`) → `evaluate()` (state must be OK) → `check()` → throttle per leg → client.
 - Any failure returns `sent=False` with reasons, and the client is **never called**.
 - BUY legs are sent before SELL legs, so a hedge exists before the short leg. If any leg errors, the router stops sending, engages the kill switch with `leg_failure`, and returns the order ids already sent so that the reconciliation in Plan 04 can unwind them.
 - The test `test_no_bypass.py` fails if any module outside `trader/router.py` and `trader/broker/` calls `place_order`.
@@ -1053,9 +1054,14 @@ GROUP = OrderGroup(strategy="ic", defined_max_loss_inr=800, legs=[
     leg("SELL", "CE", 24500), leg("BUY", "CE", 24700)])
 
 
-def router(tmp_path, client, equity=100000):
-    st = RiskState(equity_peak=100000, day_start_equity=100000, equity=equity)
-    return OrderRouter(CFG, INST, st, KillSwitch(tmp_path / "KILL"), NoThrottle(), client)
+NOW = 1_000_000.0
+
+
+def router(tmp_path, client, equity=100000, equity_ts=NOW):
+    st = RiskState(equity_peak=100000, day_start_equity=100000, equity=equity,
+                   equity_ts=equity_ts)
+    return OrderRouter(CFG, INST, st, KillSwitch(tmp_path / "KILL"), NoThrottle(), client,
+                       clock=lambda: NOW)
 
 
 def test_buys_before_sells(tmp_path):
@@ -1075,6 +1081,13 @@ def test_day_stop_blocks(tmp_path):
     c = FakeClient()
     r = router(tmp_path, c, equity=97000).submit(GROUP, product="NRML", pricetype="MARKET")
     assert not r.sent and c.calls == []
+
+
+def test_stale_or_missing_equity_blocks(tmp_path):
+    for ts in (None, NOW - 11):
+        c = FakeClient()
+        r = router(tmp_path, c, equity_ts=ts).submit(GROUP, product="NRML", pricetype="MARKET")
+        assert not r.sent and r.reasons == ["stale_equity"] and c.calls == []
 
 
 def test_leg_failure_engages_kill(tmp_path):
@@ -1106,6 +1119,7 @@ def test_only_router_calls_place_order():
 - [ ] **Step 3: Implement `src/trader/router.py`**
 
 ```python
+import time
 from dataclasses import dataclass, field
 
 from trader.models import OrderGroup
@@ -1124,14 +1138,18 @@ class OrderRouter:
     """The only path from a strategy signal to the broker."""
 
     def __init__(self, cfg, instruments, state, killswitch, throttle, client,
-                 margin_used=lambda: 0.0):
+                 margin_used=lambda: 0.0, clock=time.time, max_equity_age_s=10.0):
         self.cfg, self.instruments, self.state = cfg, instruments, state
         self.killswitch, self.throttle, self.client = killswitch, throttle, client
         self.margin_used = margin_used
+        self.clock, self.max_equity_age_s = clock, max_equity_age_s
 
     def submit(self, group: OrderGroup, *, product: str, pricetype: str) -> RouteResult:
         if self.killswitch.is_engaged():
             return RouteResult(False, reasons=["kill_switch"])
+        ts = self.state.equity_ts
+        if ts is None or self.clock() - ts > self.max_equity_age_s:
+            return RouteResult(False, reasons=["stale_equity"])
         status = evaluate(self.state, self.cfg)
         if status != "OK":
             return RouteResult(False, reasons=[status.lower()])
@@ -1309,7 +1327,7 @@ def make_crypto_client(env: Mapping[str, str] = os.environ, live: bool = False) 
 | §6 kill switch | 5 |
 | §2/§7 ≤ 2 orders/sec | 6 |
 | §3 only `broker/` talks to OpenAlgo; live-mode double lock | 7 |
-| §3 every order passes `risk/`, no bypass; §7 leg-failure handling | 8 |
+| §3 every order passes `risk/`, no bypass; §7 leg-failure handling and stale-data block | 8 |
 | §14.10 crypto in phase one: adapter, testnet, live guard | 9 (24/7 runtime in Plan 09) |
 
 Everything else in the spec is assigned to Plans 02–09 in the table at the top. Nothing is dropped.
