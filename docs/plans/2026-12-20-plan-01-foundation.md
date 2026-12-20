@@ -945,7 +945,7 @@ class Throttle:
 - With `live=True`, the constructor raises `LiveModeError` unless `env["TRADER_LIVE_CONFIRM"] == "I_ACCEPT_LIVE_RISK"`.
 - Requests are sent as POST JSON to `/api/v1/placeorder`, `/api/v1/positionbook` and `/api/v1/funds`, with `apikey` in the body.
 - If the response JSON has `status != "success"`, the client raises `BrokerError` carrying the message.
-- The API key never appears in an exception message or a log line.
+- The API key never appears in an exception message or a log line. httpx and httpcore loggers are pinned at WARNING or above, because their DEBUG output includes request bodies.
 
 > **Verify before implementing:** check the endpoint paths and field names against the OpenAlgo docs for the release tag pinned in Plan 04. The names below (`apikey, strategy, symbol, action, exchange, pricetype, product, quantity, price, trigger_price`) follow OpenAlgo's documented v1 REST API. If a pinned release differs, change only this file and its tests.
 
@@ -984,6 +984,12 @@ def test_place_order_posts_and_returns_id():
     assert b'"action":"BUY"' in body.replace(b" ", b"")
 
 
+def test_httpx_body_logging_suppressed():
+    import logging
+    assert logging.getLogger("httpx").level >= logging.WARNING
+    assert logging.getLogger("httpcore").level >= logging.WARNING
+
+
 @respx.mock
 def test_broker_error_hides_key():
     respx.post(f"{URL}/api/v1/placeorder").mock(
@@ -997,12 +1003,17 @@ def test_broker_error_hides_key():
 - [ ] **Step 3: Implement**
 
 ```python
+import logging
 import os
 from collections.abc import Mapping
 
 import httpx
 
 from trader.models import Leg
+
+# httpx/httpcore DEBUG logs include request bodies, which carry the API key.
+for _name in ("httpx", "httpcore"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
 
 LIVE_TOKEN = "I_ACCEPT_LIVE_RISK"
 
@@ -1071,7 +1082,7 @@ class OpenAlgoClient:
 - Any failure returns `sent=False` with reasons, and the client is **never called**.
 - BUY legs are sent before SELL legs, so a hedge exists before the short leg. If any leg errors, the router stops sending and engages the kill switch with `leg_failure`. It then **immediately unwinds**: for each leg already sent, in reverse order, it sends the opposite side, throttled but without pre-trade checks, since closing only reduces risk. The ids of the closing orders go in `unwound`, and the symbols of any that fail go in `unwind_failed`, which drives an alert.
 - `sent=True` means the broker **accepted** the orders, not that they **filled**. Plan 04 tracks fills against the broker order book.
-- The test `test_no_bypass.py` fails if any module outside `trader/router.py` and `trader/broker/` calls `place_order`.
+- `test_no_bypass.py` parses every module's AST. It fails if any module outside `router.py` and `broker/` references `place_order` (as an attribute or as a string), or if any module other than `router.py`, `app.py` or `broker/` imports the broker clients. `broker/__init__.py` must be empty.
 
 - [ ] **Step 1: Failing tests `tests/test_router.py`**
 
@@ -1159,23 +1170,50 @@ def test_leg_failure_engages_kill(tmp_path):
     assert c.calls == ["BUY", "SELL"] and r.unwound == ["2"] and r.unwind_failed == []
 ```
 
-`tests/test_no_bypass.py`:
+`tests/test_no_bypass.py` (AST, not text search):
 
 ```python
+import ast
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "trader"
-ALLOWED = {SRC / "router.py"}
+BROKER = SRC / "broker"
+MAY_CALL = {SRC / "router.py"}                # only file that calls place_order
+MAY_IMPORT = {SRC / "router.py", SRC / "app.py"}  # app.py = composition root (Plan 04)
+GUARDED = {"trader.broker.openalgo", "trader.broker.crypto"}
 
 
-def test_only_router_calls_place_order():
-    offenders = [
-        p for p in SRC.rglob("*.py")
-        if p not in ALLOWED and "broker" not in p.parts
-        and "place_order(" in p.read_text(encoding="utf-8")
-    ]
+def _offences(path: Path):
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        where = f"{path.relative_to(SRC)}:{getattr(node, 'lineno', '?')}"
+        if path not in MAY_CALL:
+            if isinstance(node, ast.Attribute) and node.attr == "place_order":
+                yield f"{where} references .place_order"
+            if isinstance(node, ast.Constant) and node.value == "place_order":
+                yield f"{where} 'place_order' string (getattr bypass)"
+        if path not in MAY_IMPORT:
+            if isinstance(node, ast.Import) and any(a.name in GUARDED for a in node.names):
+                yield f"{where} imports broker client"
+            if isinstance(node, ast.ImportFrom):
+                if node.module in GUARDED or (
+                    node.module == "trader.broker"
+                    and any(a.name in {"openalgo", "crypto"} for a in node.names)
+                ):
+                    yield f"{where} imports broker client"
+
+
+def test_only_router_reaches_order_api():
+    offenders = [o for p in SRC.rglob("*.py")
+                 if BROKER not in p.parents for o in _offences(p)]
     assert offenders == [], f"order bypass: {offenders}"
+
+
+def test_broker_package_exports_nothing():
+    assert (BROKER / "__init__.py").read_text(encoding="utf-8").strip() == ""
 ```
+
+This catches aliasing, `getattr` string tricks and stray imports. It cannot stop deliberate obfuscation; CI code review and the owner-only live switch remain the backstop.
 
 - [ ] **Step 2: Run it.** It should fail.
 - [ ] **Step 3: Implement `src/trader/router.py`**
@@ -1410,7 +1448,7 @@ def make_crypto_client(env: Mapping[str, str] = os.environ, live: bool = False) 
 | §6 kill switch | 5 |
 | §2/§7 ≤ 2 orders/sec | 6 |
 | §3 only `broker/` talks to OpenAlgo; live-mode double lock | 7 |
-| §3 every order passes `risk/`, no bypass; §7 leg-failure immediate unwind and stale-data block | 8 |
+| §3 every order passes `risk/`, AST-enforced no bypass, API key kept out of logs; §7 leg-failure immediate unwind and stale-data block | 8 |
 | §14.10 crypto in phase one: adapter, testnet, live guard | 9 (24/7 runtime in Plan 09) |
 
 Everything else in the spec is assigned to Plans 02–09 in the table at the top. Nothing is dropped.
