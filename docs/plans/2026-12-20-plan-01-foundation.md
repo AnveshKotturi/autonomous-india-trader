@@ -382,12 +382,16 @@ Plan 02 has a task that fetches the current lot sizes from the broker instrument
   - `evaluate(state: RiskState, cfg: RiskConfig) -> LimitStatus`, which also updates `state.equity_peak`, `state.day_stopped` and `state.halted`
   - `new_day(state) -> None`, which resets `day_stopped` and `day_start_equity` but **never** `halted`
   - `owner_reset_halt(state) -> None`
+  - `save_state(state: RiskState, path: Path) -> None`: atomic write (temp file, then `os.replace`)
+  - `load_state(path: Path, capital_inr: float) -> RiskState`: **fail-closed**. A missing or corrupt file returns a state with `halted=True`, so trading cannot resume until the owner resets it.
 
 **Acceptance Criteria:**
 - A daily loss at exactly 2% of capital returns `DAY_STOP`.
 - A drawdown at exactly 10% from peak returns `HALT`, and `halted` stays true across `new_day()`.
 - Only `owner_reset_halt` clears `halted`.
 - A new equity high raises `equity_peak`.
+- State survives a restart: `save_state` then `load_state` round-trips every field.
+- A missing or corrupt state file loads as `halted=True` (fail-closed).
 
 - [ ] **Step 1: Failing tests `tests/risk/test_limits.py`** (also create an empty `tests/risk/__init__.py`)
 
@@ -426,6 +430,22 @@ def test_new_high_raises_peak():
     st = s(105000)
     evaluate(st, CFG)
     assert st.equity_peak == 105000
+
+
+def test_state_round_trips(tmp_path):
+    from trader.risk.limits import load_state, save_state
+    st = s(95000)
+    st.day_stopped = True
+    save_state(st, tmp_path / "risk_state.json")
+    assert load_state(tmp_path / "risk_state.json", 100000) == st
+
+
+def test_missing_or_corrupt_state_fails_closed(tmp_path):
+    from trader.risk.limits import load_state
+    assert load_state(tmp_path / "nope.json", 100000).halted is True
+    bad = tmp_path / "bad.json"
+    bad.write_text("{not json", encoding="utf-8")
+    assert load_state(bad, 100000).halted is True
 ```
 
 - [ ] **Step 2: Run it.** The test should fail with an import error.
@@ -465,7 +485,10 @@ class RiskDecision(BaseModel):
 
 ```python
 # src/trader/risk/limits.py
-from dataclasses import dataclass
+import json
+import os
+from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Literal
 
 from trader.config import RiskConfig
@@ -503,6 +526,23 @@ def new_day(state: RiskState) -> None:
 def owner_reset_halt(state: RiskState) -> None:
     state.halted = False
     state.equity_peak = state.equity
+
+
+def save_state(state: RiskState, path: Path) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(asdict(state)), encoding="utf-8")
+    os.replace(tmp, path)  # atomic on the same filesystem
+
+
+def load_state(path: Path, capital_inr: float) -> RiskState:
+    """Fail closed: anything unreadable starts halted until the owner resets."""
+    try:
+        return RiskState(**json.loads(Path(path).read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError):
+        return RiskState(equity_peak=capital_inr, day_start_equity=capital_inr,
+                         equity=capital_inr, halted=True)
 ```
 
 - [ ] **Step 4: Run it.** `uv run pytest tests/risk -q` should pass.
@@ -1264,7 +1304,7 @@ def make_crypto_client(env: Mapping[str, str] = os.environ, live: bool = False) 
 |---|---|
 | §11 secrets, gitleaks, push protection, Dependabot, pinned deps | 1 |
 | §6 limits that may only tighten; live off by default | 2, 7 |
-| §6 daily 2% stop and 10% drawdown halt with owner reset | 3 |
+| §6 daily 2% stop and 10% drawdown halt with owner reset; fail-closed state persistence | 3 |
 | §6 1% per-trade worst case, 3× ATR gap, capital gating, naked-short ban, no averaging down, margin cap, max lots | 4 |
 | §6 kill switch | 5 |
 | §2/§7 ≤ 2 orders/sec | 6 |
