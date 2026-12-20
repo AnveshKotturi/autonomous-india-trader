@@ -373,7 +373,7 @@ Plan 02 has a task that fetches the current lot sizes from the broker instrument
 
 **Interfaces:**
 - Produces from `models.py`:
-  - `Leg(symbol: str, exchange: str, side: Literal["BUY","SELL"], lots: int, option_type: Literal["CE","PE"] | None = None, strike: float | None = None, expiry: str | None = None)`
+  - `Leg(symbol: str, exchange: str, side: Literal["BUY","SELL"], lots: int, option_type: Literal["CE","PE"] | None = None, strike: float | None = None, expiry: str | None = None, price: float | None = None)`
   - `OrderGroup(strategy: str, legs: list[Leg], stop_distance: float | None = None, atr: float | None = None, defined_max_loss_inr: float | None = None, margin_required_inr: float = 0, is_add_to_loser: bool = False)`
   - `RiskDecision(allowed: bool, reasons: list[str])`
 - Produces from `limits.py`:
@@ -466,6 +466,7 @@ class Leg(BaseModel):
     option_type: Literal["CE", "PE"] | None = None
     strike: float | None = None
     expiry: str | None = None
+    price: float | None = None  # limit price per unit; lets risk credit known premium
 
 
 class OrderGroup(BaseModel):
@@ -559,13 +560,15 @@ def load_state(path: Path, capital_inr: float) -> RiskState:
 
 **Interfaces:**
 - Consumes: `RiskConfig`, `Instrument`, `OrderGroup`, `Leg`, `RiskDecision`, `RiskState`.
-- Produces: `check(group: OrderGroup, cfg: RiskConfig, instruments: dict[str, Instrument], state: RiskState, margin_used_inr: float) -> RiskDecision`.
+- Produces: `check(group: OrderGroup, cfg: RiskConfig, instruments: dict[str, Instrument], state: RiskState, margin_used_inr: float) -> RiskDecision` and `structural_max_loss(legs: list[Leg], instruments: dict[str, Instrument]) -> float | None`.
 
 **Acceptance Criteria:**
 - Any unhedged short option leg is rejected with `naked_short_option`. A short leg counts as hedged only if a BUY leg exists with the same symbol, option_type and expiry and at least as many lots.
 - If a futures leg is missing `stop_distance` or `atr`, the group is rejected with `missing_stop_or_atr`.
 - Worst-case loss on futures = (stop_distance + gap_atr_multiple × atr) × lot_size × lots. If it exceeds max_trade_risk_pct of `state.equity`, the group is rejected with `trade_risk_exceeds_limit`. This applies even at 1 lot, and it is what makes capital gating work.
 - An option group with no `defined_max_loss_inr` is rejected with `undefined_option_risk`.
+- **The engine does not trust the strategy's number.** `structural_max_loss` computes the worst expiry payoff from strikes, sides and lots for each symbol. It checks every strike and zero, and subtracts the net premium only when every leg has a `price`. Option risk = max(computed, `defined_max_loss_inr`).
+- Legs it cannot compute are rejected with `unverifiable_option_risk`: a missing strike or expiry, mixed expiries (calendars come later), net short calls (unbounded) or an unknown symbol.
 - `is_add_to_loser=True` is rejected with `averaging_down_banned`.
 - margin_used + margin_required > max_margin_pct of equity is rejected with `margin_cap`.
 - Lots above `max_lots[symbol]` are rejected with `max_lots`.
@@ -600,10 +603,11 @@ def opt(side, ot, strike, lots=1):
                option_type=ot, strike=strike, expiry="2027-01-05")
 
 
-def condor(max_loss=3000.0):
+def condor(max_loss=800.0, wing=10):
+    # 10-point wings x lot 75 = 750 structural max loss (fits 1% of 1 lakh)
     return OrderGroup(strategy="ic", defined_max_loss_inr=max_loss, legs=[
-        opt("SELL", "CE", 24500), opt("BUY", "CE", 24700),
-        opt("SELL", "PE", 23500), opt("BUY", "PE", 23300)])
+        opt("SELL", "CE", 24500), opt("BUY", "CE", 24500 + wing),
+        opt("SELL", "PE", 23500), opt("BUY", "PE", 23500 - wing)])
 
 
 def fut(symbol, lots, stop, atr):
@@ -627,6 +631,25 @@ def test_option_without_defined_risk_rejected():
 
 def test_condor_risk_over_one_percent_rejected():
     assert "trade_risk_exceeds_limit" in check(condor(2500.0), CFG, INST, st(), 0).reasons
+
+
+def test_engine_overrides_understated_strategy_risk():
+    # 200-point wings: real max loss 200 * 75 = 15000, strategy claims 100
+    d = check(condor(100.0, wing=200), CFG, INST, st(), 0)
+    assert "trade_risk_exceeds_limit" in d.reasons
+
+
+def test_structural_max_loss_credits_known_premium():
+    from trader.risk.pretrade import structural_max_loss
+    legs = [opt("SELL", "CE", 24500), opt("BUY", "CE", 24520)]
+    legs[0].price, legs[1].price = 12.0, 4.0  # net credit 8 points
+    assert structural_max_loss(legs, INST) == (20 - 8) * 75
+
+
+def test_unverifiable_option_risk_rejected():
+    g = OrderGroup(strategy="x", defined_max_loss_inr=100, legs=[
+        Leg(symbol="NIFTY", exchange="NFO", side="BUY", lots=1, option_type="CE")])
+    assert "unverifiable_option_risk" in check(g, CFG, INST, st(), 0).reasons
 
 
 def test_mini_gold_within_gap_stress_allowed():
@@ -686,6 +709,39 @@ def _is_hedged(short: Leg, legs: list[Leg]) -> bool:
     return hedge_lots >= short_lots
 
 
+def structural_max_loss(legs: list[Leg], instruments: dict[str, Instrument]) -> float | None:
+    """Worst expiry loss in INR from the legs themselves; None if it cannot be bounded."""
+    by_symbol: dict[str, list[Leg]] = {}
+    for leg in legs:
+        if leg.option_type:
+            by_symbol.setdefault(leg.symbol, []).append(leg)
+    total = 0.0
+    for symbol, group in by_symbol.items():
+        inst = instruments.get(symbol)
+        if inst is None or any(g.strike is None or g.expiry is None for g in group):
+            return None
+        if len({g.expiry for g in group}) > 1:
+            return None
+        sign = {"BUY": 1, "SELL": -1}
+        net_calls = sum(sign[g.side] * g.lots for g in group if g.option_type == "CE")
+        if net_calls < 0:
+            return None  # unbounded upside
+
+        def payoff(price: float) -> float:
+            value = 0.0
+            for g in group:
+                intrinsic = (max(price - g.strike, 0.0) if g.option_type == "CE"
+                             else max(g.strike - price, 0.0))
+                value += sign[g.side] * g.lots * intrinsic
+            return value
+
+        worst_points = -min(payoff(p) for p in [0.0, *sorted({g.strike for g in group})])
+        if all(g.price is not None for g in group):
+            worst_points -= sum(-sign[g.side] * g.lots * g.price for g in group)
+        total += max(worst_points, 0.0) * inst.lot_size
+    return total
+
+
 def check(group: OrderGroup, cfg: RiskConfig, instruments: dict[str, Instrument],
           state: RiskState, margin_used_inr: float) -> RiskDecision:
     reasons: list[str] = []
@@ -715,10 +771,12 @@ def check(group: OrderGroup, cfg: RiskConfig, instruments: dict[str, Instrument]
 
     opt_risk = 0.0
     if option_legs:
+        computed = structural_max_loss(group.legs, instruments)
+        if computed is None:
+            reasons.append("unverifiable_option_risk")
         if group.defined_max_loss_inr is None:
             reasons.append("undefined_option_risk")
-        else:
-            opt_risk = group.defined_max_loss_inr
+        opt_risk = max(computed or 0.0, group.defined_max_loss_inr or 0.0)
     if fut_risk + opt_risk > limit_inr:
         reasons.append("trade_risk_exceeds_limit")
 
@@ -1051,7 +1109,7 @@ def leg(side, ot, k):
 
 
 GROUP = OrderGroup(strategy="ic", defined_max_loss_inr=800, legs=[
-    leg("SELL", "CE", 24500), leg("BUY", "CE", 24700)])
+    leg("SELL", "CE", 24500), leg("BUY", "CE", 24510)])  # 10 x 75 = 750 max loss
 
 
 NOW = 1_000_000.0
@@ -1323,7 +1381,7 @@ def make_crypto_client(env: Mapping[str, str] = os.environ, live: bool = False) 
 | §11 secrets, gitleaks, push protection, Dependabot, pinned deps | 1 |
 | §6 limits that may only tighten; live off by default | 2, 7 |
 | §6 daily 2% stop (of day-start equity) and 10% drawdown halt with owner reset; fail-closed state persistence | 3 |
-| §6 1% per-trade worst case, 3× ATR gap, capital gating, naked-short ban, no averaging down, margin cap, max lots | 4 |
+| §6 1% per-trade worst case (engine-computed option max loss), 3× ATR gap, capital gating, naked-short ban, no averaging down, margin cap, max lots | 4 |
 | §6 kill switch | 5 |
 | §2/§7 ≤ 2 orders/sec | 6 |
 | §3 only `broker/` talks to OpenAlgo; live-mode double lock | 7 |
