@@ -8,7 +8,8 @@
 
 This is a self-hosted trading system for Indian markets that runs on its own during market hours:
 
-- **Markets:** MCX gold (small contracts and option spreads) and NSE index options (NIFTY, BANKNIFTY).
+- **Markets:** MCX gold, through **mini futures** (GOLDPETAL and GOLDGUINEA) and option spreads, plus NSE index options (NIFTY and BANKNIFTY).
+- **Starting capital:** ₹1 lakh. Size grows automatically as capital compounds.
 - **Broker:** Zerodha (Kite Connect) for live trading. Paper trading and data use **Upstox**, whose API is free and includes data. Both connect through [OpenAlgo](https://github.com/marketcalls/openalgo), so the broker can be swapped without rewriting strategies.
 - **Objective:** grow capital aggressively but **only at low to moderate risk**. High-risk strategies are excluded by rule (§6).
 - **Autonomy:** the system searches for strategies, backtests them, paper trades them, executes them, enforces risk limits, squares off positions and reports. The owner does only four things:
@@ -36,7 +37,7 @@ This is a self-hosted trading system for Indian markets that runs on its own dur
 | Login must be OAuth with TOTP two-factor | SEBI and Zerodha | One-tap login in the morning (§9). No stored password or TOTP secret. |
 | Kite market data costs ₹500/month | Zerodha | Paper trading and data run on Upstox (free). Zerodha is paid for only when going live. |
 | No historical data for expired option contracts from Kite or Upstox | Broker APIs | Simulated option backtests plus real option chains recorded from day one (§5) |
-| Live capital under ₹5 lakh | Owner | Defined-risk option spreads and small gold contracts. Full-size futures are blocked (§6). |
+| Starting live capital is ₹1 lakh | Owner | Defined-risk option spreads and mini gold futures. Larger futures (GOLDM, index futures) stay blocked until capital passes their gap test (§6). |
 | OpenAlgo is licensed AGPL-3.0 | Upstream | Runs as a separate service reached over REST and MCP. It is not copied into this repo. |
 
 Sources are in [`docs/research/2026-12-20-repo-and-sebi-research.md`](../research/2026-12-20-repo-and-sebi-research.md).
@@ -89,7 +90,7 @@ How the parts connect:
 **Starter strategies.** These are sized for capital under ₹5 lakh and are listed in build order:
 1. **NIFTY weekly iron condor.** A four-leg option position with a known, capped maximum loss.
 2. **Index breakout via debit spreads** on NIFTY or BANKNIFTY. The most you can lose is the premium paid.
-3. **Gold trend.** Uses small MCX gold contracts (GOLDTEN, GOLDGUINEA or GOLDPETAL; liquidity to be checked) or MCX gold option spreads.
+3. **Mini gold futures trend.** GOLDPETAL and GOLDGUINEA futures, using an ATR breakout with an ATR trailing stop. The number of lots grows with equity, within the 1% gap-stress rule per trade. Liquidity has to be checked before this goes live. This is the owner's chosen aggressive-but-capped growth engine.
 
 **Discovery engine.** It keeps a library of strategy families:
 - trend
@@ -131,6 +132,7 @@ It backtests variants automatically and ranks them by **risk-adjusted return** (
   - A **watchdog** sends an aggressive exit if price crosses the stop and the stop order has not filled.
 - **Position sizing:** sizes compound with equity, so they grow as capital grows, but always within the limits above.
 - **Kill switch:** available from the dashboard, a command line, or a file flag. It closes all positions and stops trading.
+- **Contract unlock:** a larger contract, such as GOLDM or index futures, is unlocked automatically only once equity passes that contract's gap-stress check at 1 lot. The owner gets a push alert when this happens.
 
 ## 7. Failure handling
 
@@ -168,7 +170,8 @@ At 08:45 IST the bot sends a push notification with the broker's official login 
 
 - **Install:** open the URL on the phone and choose "Add to Home screen". Free, no app store involved. On iOS, push notifications work only once the app has been added to the home screen.
 - **Shows:** live positions and P&L, today's trades, the active strategy, risk-limit gauges, health, the supervisor log, the discovery leaderboard and backtest results.
-- **Controls:** **Pause** and **Kill switch** only. No buy or sell buttons.
+- **Live stream:** every order event (placed, filled, rejected, cancelled, stop modified) and the live P&L are pushed over WebSocket or SSE. They should reach the phone in under 1 second, though the network may add delay. Nanosecond reporting isn't possible: broker ticks arrive a few times a second, and the delay over the network to the phone is 50–300 ms.
+- **Controls:** **Pause** and **Kill switch**, on every screen. There are no buy or sell buttons.
 - **Alerts:** web push for the login link, risk events, the dead-man alarm and the daily summary. **No Telegram.**
 - **Access:** through a Cloudflare Tunnel, gated by Cloudflare Access to the owner's email only. No inbound ports are open on the VPS.
 
@@ -234,6 +237,9 @@ At 08:45 IST the bot sends a push notification with the broker's official login 
 
 ### Changes from the first draft
 The strategies changed from futures-first to options-spread-first. Added: the discovery engine, the data layer, the PWA dashboard, the heartbeat monitor, the free-cost stack, the Upstox paper broker, gap stress, capital gating and the de-risk-only supervisor.
+
+- **Futures at ₹1 lakh:** mini gold futures, within the existing limits. The owner declined to raise the limits. See [`docs/research/capital-growth-math.md`](../research/capital-growth-math.md) for the doubling-time math.
+- **Live view:** streamed to the phone in under 1 second, with Kill and Pause on every screen. The nanosecond request was explained as infeasible.
 
 ### Deferred
 - Paid historical F&O data, if real chains are needed sooner.
