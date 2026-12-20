@@ -940,14 +940,16 @@ class Throttle:
   - `.funds() -> dict`
   - `LiveModeError`
   - `BrokerError`
+  - `PaperModeError`: raised when `live=False` but OpenAlgo is not confirmed to be in Analyzer (paper) mode
 
 **Acceptance Criteria:**
 - With `live=True`, the constructor raises `LiveModeError` unless `env["TRADER_LIVE_CONFIRM"] == "I_ACCEPT_LIVE_RISK"`.
 - Requests are sent as POST JSON to `/api/v1/placeorder`, `/api/v1/positionbook` and `/api/v1/funds`, with `apikey` in the body.
 - If the response JSON has `status != "success"`, the client raises `BrokerError` carrying the message.
+- **Paper mode is enforced, fail-closed.** With `live=False`, every `place_order` first calls OpenAlgo's analyzer-status endpoint. It raises `PaperModeError` without sending the order unless the response says Analyzer mode is on. An error or a missing field counts as off. Testing can never place a real order.
 - The API key never appears in an exception message or a log line. httpx and httpcore loggers are pinned at WARNING or above, because their DEBUG output includes request bodies.
 
-> **Verify before implementing:** check the endpoint paths and field names against the OpenAlgo docs for the release tag pinned in Plan 04. The names below (`apikey, strategy, symbol, action, exchange, pricetype, product, quantity, price, trigger_price`) follow OpenAlgo's documented v1 REST API. If a pinned release differs, change only this file and its tests.
+> **Verify before implementing:** check the analyzer-status path and response field (assumed below as `/api/v1/analyzer` returning `data.analyze_mode`), as well as the endpoint paths and field names against the OpenAlgo docs for the release tag pinned in Plan 04. The names below (`apikey, strategy, symbol, action, exchange, pricetype, product, quantity, price, trigger_price`) follow OpenAlgo's documented v1 REST API. If a pinned release differs, change only this file and its tests.
 
 - [ ] **Step 1: Failing tests**
 
@@ -956,7 +958,7 @@ import httpx
 import pytest
 import respx
 
-from trader.broker.openalgo import BrokerError, LiveModeError, OpenAlgoClient
+from trader.broker.openalgo import BrokerError, LiveModeError, OpenAlgoClient, PaperModeError
 from trader.models import Leg
 
 URL = "http://openalgo.local"
@@ -967,6 +969,12 @@ def client(live=False, env=None):
     return OpenAlgoClient(URL, "SECRET-KEY", live=live, env=env or {}, http=httpx.Client())
 
 
+def analyzer(on=True):
+    return respx.post(f"{URL}/api/v1/analyzer").mock(
+        return_value=httpx.Response(200, json={"status": "success",
+                                               "data": {"analyze_mode": on}}))
+
+
 def test_live_requires_confirm_env():
     with pytest.raises(LiveModeError):
         client(live=True)
@@ -975,6 +983,7 @@ def test_live_requires_confirm_env():
 
 @respx.mock
 def test_place_order_posts_and_returns_id():
+    analyzer(True)
     route = respx.post(f"{URL}/api/v1/placeorder").mock(
         return_value=httpx.Response(200, json={"status": "success", "orderid": "42"}))
     oid = client().place_order(LEG, strategy="gold", product="NRML",
@@ -991,7 +1000,22 @@ def test_httpx_body_logging_suppressed():
 
 
 @respx.mock
+def test_paper_mode_refuses_when_analyzer_off_or_unknown():
+    order = respx.post(f"{URL}/api/v1/placeorder").mock(
+        return_value=httpx.Response(200, json={"status": "success", "orderid": "1"}))
+    analyzer(False)
+    with pytest.raises(PaperModeError):
+        client().place_order(LEG, strategy="g", product="NRML", pricetype="MARKET", quantity=1)
+    respx.post(f"{URL}/api/v1/analyzer").mock(
+        return_value=httpx.Response(500, json={"status": "error", "message": "down"}))
+    with pytest.raises(PaperModeError):
+        client().place_order(LEG, strategy="g", product="NRML", pricetype="MARKET", quantity=1)
+    assert not order.called
+
+
+@respx.mock
 def test_broker_error_hides_key():
+    analyzer(True)
     respx.post(f"{URL}/api/v1/placeorder").mock(
         return_value=httpx.Response(200, json={"status": "error", "message": "bad symbol"}))
     with pytest.raises(BrokerError) as e:
@@ -1026,6 +1050,10 @@ class BrokerError(RuntimeError):
     pass
 
 
+class PaperModeError(RuntimeError):
+    pass
+
+
 class OpenAlgoClient:
     def __init__(self, base_url: str, api_key: str, live: bool,
                  env: Mapping[str, str] = os.environ, http: httpx.Client | None = None):
@@ -1043,8 +1071,19 @@ class OpenAlgoClient:
             raise BrokerError(f"{path}: {data.get('message', r.status_code)}")
         return data
 
+    def _assert_paper(self) -> None:
+        """Fail closed: in paper mode, refuse unless OpenAlgo confirms Analyzer mode."""
+        try:
+            data = self._post("/api/v1/analyzer", {})
+        except (BrokerError, httpx.HTTPError, ValueError):
+            raise PaperModeError("cannot confirm OpenAlgo analyzer mode") from None
+        if (data.get("data") or {}).get("analyze_mode") is not True:
+            raise PaperModeError("live=false but OpenAlgo analyzer mode is OFF")
+
     def place_order(self, leg: Leg, *, strategy: str, product: str, pricetype: str,
                     quantity: int, price: float = 0, trigger_price: float = 0) -> str:
+        if not self.live:
+            self._assert_paper()
         data = self._post("/api/v1/placeorder", {
             "strategy": strategy, "symbol": leg.symbol, "action": leg.side,
             "exchange": leg.exchange, "pricetype": pricetype, "product": product,
@@ -1447,8 +1486,32 @@ def make_crypto_client(env: Mapping[str, str] = os.environ, live: bool = False) 
 | §6 1% per-trade worst case (engine-computed option max loss), 3× ATR gap, capital gating, naked-short ban, no averaging down, margin cap, max lots | 4 |
 | §6 kill switch | 5 |
 | §2/§7 ≤ 2 orders/sec | 6 |
-| §3 only `broker/` talks to OpenAlgo; live-mode double lock | 7 |
+| §3 only `broker/` talks to OpenAlgo; live-mode double lock; paper mode enforced via Analyzer check (zero-spend testing) | 7 |
 | §3 every order passes `risk/`, AST-enforced no bypass, API key kept out of logs; §7 leg-failure immediate unwind and stale-data block | 8 |
 | §14.10 crypto in phase one: adapter, testnet, live guard | 9 (24/7 runtime in Plan 09) |
 
 Everything else in the spec is assigned to Plans 02–09 in the table at the top. Nothing is dropped.
+
+## Stress Test Results: Plan 01
+
+### Resolved decisions
+1. Risk state is persisted atomically and fails closed: a missing or corrupt file starts halted (Task 3).
+2. Orders are blocked when the equity reading is missing or more than 10 seconds old (Task 8).
+3. The daily 2% loss is measured on the day's starting equity, so it scales with the account (Task 3, spec §6).
+4. The engine computes option max loss itself, takes the larger of its figure and the strategy's, and rejects legs it cannot bound (Task 4).
+5. Strategy 1 is now mini gold futures. The NIFTY condor fails the 1% (₹1,000) check at ₹1 lakh, so the owner chose gold first (spec §5).
+6. On a leg failure, the router immediately sends opposite-side orders to unwind; `sent` means accepted, not filled (Task 8).
+7. The no-bypass test is AST-based, broker exports are empty, and httpx body logging is suppressed (Tasks 7–8).
+8. *(Found in the self-check.)* Paper mode is enforced: every paper order requires OpenAlgo Analyzer mode to be confirmed ON, otherwise it is refused (Task 7). Owner rule: zero money spent on testing.
+
+### Changes made
+- Test fixtures had passed a ₹3,000 condor loss against a ₹1,000 limit. Fixed.
+- `Leg.price` was added so known premium can be credited.
+
+### Deferred
+- Fill tracking and order-book reconciliation go to Plan 04.
+- Calendar spreads (mixed expiries) are currently rejected as unverifiable. Support goes to Plan 07.
+- Real lot sizes and margins are checked against the broker in Plan 02.
+
+### Confidence
+- **Overall:** High for the safety core. Medium for the OpenAlgo field names, which must be verified against the pinned release.
