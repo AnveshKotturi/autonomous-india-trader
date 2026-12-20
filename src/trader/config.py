@@ -1,9 +1,11 @@
 import re
+from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, StrictBool, field_validator
 
 # Hard ceilings from the spec. Config may be stricter, never looser.
 CEIL_DAILY, CEIL_DD, CEIL_TRADE, MIN_GAP, CEIL_OPS = 2.0, 10.0, 1.0, 3.0, 2.0
@@ -23,10 +25,16 @@ class RiskConfig(BaseModel):
     max_trade_risk_pct: float = Field(gt=0, le=CEIL_TRADE)
     gap_atr_multiple: float = Field(ge=MIN_GAP)
     max_margin_pct: float = Field(gt=0, le=100)
-    max_lots: dict[str, PositiveInt] = {}
+    max_lots: Mapping[str, PositiveInt] = Field(default_factory=lambda: MappingProxyType({}))
     allow_naked_short_options: Literal[False] = False
     orders_per_second: float = Field(gt=0, le=CEIL_OPS)
     live: StrictBool = False
+
+    @field_validator("max_lots", mode="after")
+    @classmethod
+    def _freeze_max_lots(cls, v: Mapping[str, int]) -> Mapping[str, int]:
+        # frozen=True only blocks attribute assignment; make the mapping itself read-only too.
+        return MappingProxyType(dict(v))
 
 
 class Instrument(BaseModel):

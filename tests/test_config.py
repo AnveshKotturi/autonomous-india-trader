@@ -132,3 +132,12 @@ def test_live_true_in_yaml_accepted(tmp_path):
 
 def test_live_true_accepted():
     assert RiskConfig(**{**BASE, "live": True}).live is True
+
+
+def test_max_lots_is_immutable():
+    cfg = RiskConfig(**{**BASE, "max_lots": {"NIFTY": 1}})
+    with pytest.raises(TypeError):
+        cfg.max_lots["NIFTY"] = 999
+    with pytest.raises(TypeError):
+        cfg.max_lots["BANKNIFTY"] = 5
+    assert cfg.max_lots.get("NIFTY") == 1 and cfg.max_lots.get("X", 1) == 1
