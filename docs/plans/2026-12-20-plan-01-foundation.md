@@ -236,7 +236,7 @@ gh api -X PATCH repos/AnveshKotturi/autonomous-india-trader \
 - The shipped `config/risk.yaml` loads with the owner's values: capital 100000, daily 2, drawdown 10, trade 1, gap 3, ops 2, live false.
 - `allow_naked_short_options: true` is rejected with a validation error.
 - `orders_per_second` > 2 is rejected. So is daily loss > 2, drawdown > 10, or trade risk > 1. The limits can only be made stricter by editing config, never looser.
-- Lot sizes must be positive integers.
+- Lot sizes must be positive (`float > 0`: crypto lots are fractional). Lot counts (`max_lots`, `Leg.lots`) are positive integers.
 
 - [ ] **Step 1: Failing tests `tests/test_config.py`**
 
