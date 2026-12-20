@@ -1,0 +1,8 @@
+# config/instruments.yaml: lot sizes MUST be re-verified against the exchange
+# before paper trading (they change). Values below are placeholders flagged in Plan 02.
+NIFTY:      { exchange: NFO, kind: OPT, lot_size: 75 }
+BANKNIFTY:  { exchange: NFO, kind: OPT, lot_size: 35 }
+GOLDPETAL:  { exchange: MCX, kind: FUT, lot_size: 1, allow_overnight: true }
+GOLDGUINEA: { exchange: MCX, kind: FUT, lot_size: 1, allow_overnight: true }
+BTCUSD:     { exchange: CRYPTO, kind: FUT, lot_size: 0.001, allow_overnight: true }
+ETHUSD:     { exchange: CRYPTO, kind: FUT, lot_size: 0.01, allow_overnight: true }

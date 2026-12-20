@@ -1,0 +1,11 @@
+# config/risk.yaml: owner's limits (spec §6). Edits may only tighten these.
+capital_inr: 100000
+max_daily_loss_pct: 2
+max_drawdown_pct: 10
+max_trade_risk_pct: 1
+gap_atr_multiple: 3
+max_margin_pct: 60
+max_lots: {}
+allow_naked_short_options: false
+orders_per_second: 2
+live: false
