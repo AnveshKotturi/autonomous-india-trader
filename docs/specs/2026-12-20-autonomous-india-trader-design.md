@@ -193,9 +193,11 @@ At 08:45 IST the bot sends a push notification with the broker's official login 
 
 ## 12. Cost: free for testing
 
+**Rule (owner): zero rupees are spent on testing.** Backtests, paper trading, crypto testnet, dashboard and CI are all free. Real money is used only for live trading, and only after the owner turns it on.
+
 | Item | Free choice | Paid only when |
 |---|---|---|
-| VPS + static IP | Oracle Cloud Always Free, Mumbai (needs a card at signup; capacity can be scarce) | Never, or about ₹500–1500/month if Oracle capacity is not available |
+| VPS + static IP | Oracle Cloud Always Free, Mumbai (card asked at signup for identity; nothing charged on Always Free). If Oracle capacity is unavailable, **paper testing runs on the owner's laptop**: no static IP is needed until live orders | Only at go-live, and only if Oracle Free still cannot be obtained |
 | Data + paper trading | Upstox API + OpenAlgo | — |
 | Dashboard, tunnel, login gate, heartbeat | Cloudflare free tier | — |
 | CI, repo, Dependabot | GitHub free | — |
