@@ -1121,6 +1121,7 @@ class OpenAlgoClient:
 - Any failure returns `sent=False` with reasons, and the client is **never called**.
 - BUY legs are sent before SELL legs, so a hedge exists before the short leg. If any leg errors, the router stops sending and engages the kill switch with `leg_failure`. It then **immediately unwinds**: for each leg already sent, in reverse order, it sends the opposite side, throttled but without pre-trade checks, since closing only reduces risk. The ids of the closing orders go in `unwound`, and the symbols of any that fail go in `unwind_failed`, which drives an alert.
 - `sent=True` means the broker **accepted** the orders, not that they **filled**. Plan 04 tracks fills against the broker order book.
+- Price contract (from Task 4 review): `check()` credits option premium from `Leg.price`, so every leg that has a `price` is sent as a LIMIT order at exactly that price, never MARKET. A leg without a price is sent only if `check()` passed without premium credit. `margin_required_inr` is declared by the strategy; Plan 04 must reconcile it against the broker's margin API before live trading.
 - `test_no_bypass.py` parses every module's AST. It fails if any module outside `router.py` and `broker/` references `place_order` (as an attribute or as a string), or if any module other than `router.py`, `app.py` or `broker/` imports the broker clients. `broker/__init__.py` must be empty.
 
 - [ ] **Step 1: Failing tests `tests/test_router.py`**
