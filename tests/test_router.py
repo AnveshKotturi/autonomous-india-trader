@@ -2,8 +2,15 @@ import logging
 
 import pytest
 
+import trader.broker.errors as errors_mod
+import trader.broker.openalgo as openalgo_mod
 import trader.router as router_mod
-from trader.broker.openalgo import BrokerError, OrderStateUnknown, PaperModeError
+from trader.broker.errors import (
+    BrokerError,
+    LiveModeError,
+    OrderStateUnknown,
+    PaperModeError,
+)
 from trader.broker.throttle import Throttle
 from trader.config import Instrument, RiskConfig
 from trader.models import Leg, OrderGroup
@@ -84,8 +91,9 @@ def test_leg_failure_engages_kill(tmp_path):
     rt = router(tmp_path, c)
     r = rt.submit(GROUP, product="NRML", pricetype="MARKET")
     assert not r.sent and r.order_ids == ["1"] and rt.killswitch.is_engaged()
-    # BUY went out, SELL failed, then the BUY was closed with an opposite SELL
-    assert c.calls == ["BUY", "SELL"] and r.unwound == ["2"] and r.unwind_failed == []
+    # BUY went out, SELL raised: nothing more is sent (no automatic closing order); the
+    # confirmed BUY is handed to reconciliation instead
+    assert c.calls == ["BUY"] and c.attempts == 2 and r.needs_reconcile == ["1"]
 
 
 # ---------------------------------------------------------------- helpers for the contract
@@ -149,8 +157,13 @@ def sides(client):
 def test_result_has_unknown_list_and_success_shape(tmp_path):
     c = RecClient()
     r = make(tmp_path, c).submit(GROUP, product="NRML", pricetype="MARKET")
-    assert r == RouteResult(sent=True, order_ids=["OID0", "OID1"], reasons=[], unwound=[],
-                            unwind_failed=[], unknown=[])
+    assert r == RouteResult(sent=True, order_ids=["OID0", "OID1"], reasons=[],
+                            needs_reconcile=[], unknown=[])
+
+
+def test_result_has_no_unwind_fields():
+    names = set(RouteResult.__dataclass_fields__)
+    assert names == {"sent", "order_ids", "reasons", "needs_reconcile", "unknown"}
 
 
 def test_kill_switch_checked_before_everything(tmp_path, monkeypatch):
@@ -342,20 +355,20 @@ def test_router_builds_one_throttle_from_config_when_none_given(tmp_path, monkey
 
     monkeypatch.setattr(router_mod, "Throttle", spy)
     st = RiskState(equity_peak=100000, day_start_equity=100000, equity=100000, equity_ts=NOW)
-    c = RecClient({1: RuntimeError("x")})
-    rt = OrderRouter(CFG, INST, st, KillSwitch(tmp_path / "KILL"), None, c, clock=lambda: NOW)
+    rt = OrderRouter(CFG, INST, st, KillSwitch(tmp_path / "KILL"), None, RecClient(),
+                     clock=lambda: NOW)
     assert built == [CFG.orders_per_second] and isinstance(rt.throttle, real)
     assert rt.throttle.interval == pytest.approx(0.5)
-    rt.submit(CONDOR, product="NRML", pricetype="MARKET")  # legs + unwinds
+    assert rt.submit(CONDOR, product="NRML", pricetype="MARKET").sent
     assert built == [CFG.orders_per_second]  # never a second one
 
 
-def test_one_shared_throttle_for_every_leg_and_unwind(tmp_path):
+def test_one_shared_throttle_one_acquire_per_attempt(tmp_path):
     th = CountingThrottle()
-    c = RecClient({2: RuntimeError("leg 3 fails")})  # BUY, BUY ok, first SELL fails
+    c = RecClient({2: BrokerError("leg 3 refused")})  # BUY, BUY ok, first SELL refused
     r = make(tmp_path, c, throttle=th).submit(CONDOR, product="NRML", pricetype="MARKET")
-    # 3 entry attempts + 2 unwinds, each preceded by one acquire on the same throttle
-    assert len(c.calls) == 5 and th.n == 5 and len(r.unwound) == 2
+    # 3 attempts, each preceded by one acquire on the same throttle; nothing after that
+    assert len(c.calls) == 3 and th.n == 3 and r.needs_reconcile == ["OID0", "OID1"]
 
 
 def test_injected_throttle_faster_than_config_rejected(tmp_path):
@@ -373,31 +386,25 @@ def test_throttle_error_before_first_leg_sends_nothing(tmp_path):
     c, th = RecClient(), CountingThrottle(fail_on={0})
     rt = make(tmp_path, c, throttle=th)
     r = rt.submit(GROUP, product="NRML", pricetype="MARKET")
-    assert not r.sent and c.calls == [] and r.order_ids == []
+    assert not r.sent and c.calls == [] and r.order_ids == [] and r.needs_reconcile == []
     assert "throttle_failure" in r.reasons and rt.killswitch.is_engaged()
 
 
-def test_throttle_error_mid_group_stops_and_reports_unclosed_leg(tmp_path):
-    # acquire #0 ok (BUY sent), #1 fails (SELL not sent), #2 fails (unwind not sent)
-    c, th = RecClient(), CountingThrottle(fail_on={1, 2})
-    rt = make(tmp_path, c, throttle=th)
-    r = rt.submit(GROUP, product="NRML", pricetype="MARKET")
-    assert not r.sent and len(c.calls) == 1 and r.order_ids == ["OID0"]
-    assert r.unwound == [] and r.unwind_failed == ["NIFTY"]
-    assert "throttle_failure" in r.reasons and rt.killswitch.is_engaged()
-
-
-def test_throttle_error_mid_group_then_unwind_succeeds(tmp_path):
+def test_throttle_error_mid_group_stops_and_hands_confirmed_to_reconcile(tmp_path):
+    # acquire #0 ok (BUY sent), #1 raises: no further client call of any kind
     c, th = RecClient(), CountingThrottle(fail_on={1})
-    r = make(tmp_path, c, throttle=th).submit(GROUP, product="NRML", pricetype="MARKET")
-    assert sides(c) == [("BUY", "CE"), ("SELL", "CE")] and r.unwound == ["OID1"]
+    rt = make(tmp_path, c, throttle=th)
+    r = rt.submit(CONDOR, product="NRML", pricetype="MARKET")
+    assert not r.sent and len(c.calls) == 1 and th.n == 2
+    assert r.order_ids == ["OID0"] and r.needs_reconcile == ["OID0"] and r.unknown == []
+    assert "throttle_failure" in r.reasons and rt.killswitch.reason() == "leg_failure"
 
 
-# ---------------------------------------------------------------- leg failures and unwind
+# ---------------------------------------------------------------- leg failures (no unwind)
 
 
-@pytest.mark.parametrize("exc", [RuntimeError("boom"), ValueError("bad"),
-                                 PaperModeError("mode"), BrokerError("refused"),
+@pytest.mark.parametrize("exc", [ValueError("bad"), PaperModeError("mode"),
+                                 LiveModeError("mode"), BrokerError("refused"),
                                  BrokerError("semi-auto queued")])
 def test_no_order_errors_are_leg_failures(tmp_path, exc):
     c = RecClient({1: exc})
@@ -405,29 +412,48 @@ def test_no_order_errors_are_leg_failures(tmp_path, exc):
     r = rt.submit(GROUP, product="NRML", pricetype="MARKET")
     assert not r.sent and r.reasons == ["leg_failure"] and r.unknown == []
     assert rt.killswitch.reason() == "leg_failure"
-    assert sides(c) == [("BUY", "CE"), ("SELL", "CE"), ("SELL", "CE")]
-    assert r.order_ids == ["OID0"] and r.unwound == ["OID2"]
+    assert sides(c) == [("BUY", "CE"), ("SELL", "CE")]  # nothing after the failure
+    assert r.order_ids == ["OID0"] and r.needs_reconcile == ["OID0"]
 
 
-def test_unwind_reverse_order_opposite_side_market_same_qty(tmp_path):
-    c = RecClient({2: RuntimeError("first SELL fails")})
-    g = priced_condor()
-    r = make(tmp_path, c).submit(g, product="MIS", pricetype="LIMIT")
-    assert r.order_ids == ["OID0", "OID1"]  # BUY CE, BUY PE
-    unwinds = c.calls[3:]
-    assert [(lg.side, lg.option_type, lg.strike) for lg, _ in unwinds] == [
-        ("SELL", "PE", 23490), ("SELL", "CE", 24510)]
-    for lg, kw in unwinds:
-        assert lg.price is None and kw["pricetype"] == "MARKET" and kw.get("price", 0) == 0
-        assert kw["quantity"] == 75 and kw["product"] == "MIS"
-        assert kw["strategy"] == "ic:unwind"
-    assert r.unwound == ["OID3", "OID4"] and len(c.calls) == 5
+class _SubBroker(BrokerError):
+    pass
 
 
-def test_unwind_failure_recorded_and_others_still_tried(tmp_path):
-    c = RecClient({2: RuntimeError("leg"), 3: BrokerError("unwind refused")})
-    r = make(tmp_path, c).submit(CONDOR, product="NRML", pricetype="MARKET")
-    assert r.unwind_failed == ["NIFTY"] and r.unwound == ["OID4"] and r.unknown == []
+class _SubValue(ValueError):
+    pass
+
+
+@pytest.mark.parametrize("exc", [TimeoutError("read timeout"), RuntimeError("boom"),
+                                 OSError("reset"), KeyError("orderid"),
+                                 ConnectionResetError("reset"), _SubBroker("subclass"),
+                                 _SubValue("subclass"),
+                                 __import__("json").JSONDecodeError("x", "", 0)])
+def test_unrecognised_errors_mean_order_may_exist(tmp_path, exc):
+    c = RecClient({1: exc})
+    rt = make(tmp_path, c)
+    r = rt.submit(CONDOR, product="NRML", pricetype="MARKET")
+    assert not r.sent and r.reasons == ["order_state_unknown"]
+    assert r.unknown == ["NIFTY"] and rt.killswitch.reason() == "order_state_unknown"
+    assert len(c.calls) == 2 and r.needs_reconcile == ["OID0"]
+
+
+def test_priced_buy_accepted_then_sell_fails_sends_nothing_more(tmp_path):
+    # the reviewer's scenario: an accepted (maybe unfilled) BUY LIMIT hedge must never be
+    # followed by a closing SELL MARKET
+    g = OrderGroup(strategy="ic", defined_max_loss_inr=800, legs=[
+        opt("SELL", "CE", 24500, 20.0), opt("BUY", "CE", 24510, 15.0)])
+    for exc in (BrokerError("refused"), TimeoutError("lost")):
+        c = RecClient({1: exc})
+        rt = make(tmp_path / type(exc).__name__, c)
+        r = rt.submit(g, product="NRML", pricetype="LIMIT")
+        assert [(lg.side, kw["pricetype"], kw["price"]) for lg, kw in c.calls] == [
+            ("BUY", "LIMIT", 15.0), ("SELL", "LIMIT", 20.0)]
+        assert all(kw["strategy"] == "ic" for _, kw in c.calls)
+        assert r.needs_reconcile == ["OID0"] and rt.killswitch.is_engaged()
+        n = len(c.calls)
+        rt.submit(g, product="NRML", pricetype="LIMIT")  # engaged: refused, still no call
+        assert len(c.calls) == n
 
 
 def test_order_state_unknown_on_leg(tmp_path):
@@ -438,20 +464,15 @@ def test_order_state_unknown_on_leg(tmp_path):
     assert not r.sent and r.reasons == ["order_state_unknown"]
     assert rt.killswitch.reason() == "order_state_unknown"
     assert r.unknown == ["X123"] and r.order_ids == ["OID0", "OID1"]
-    # only the two confirmed BUYs are closed; the unknown SELL is never retried and gets
-    # no blind opposite BUY; nothing after it is sent
-    unknown_leg = c.calls[2][0]
-    later = c.calls[3:]
-    assert [(lg.side, lg.option_type) for lg, _ in later] == [("SELL", "PE"), ("SELL", "CE")]
-    assert all(lg.strike != unknown_leg.strike for lg, _ in later)
-    assert r.unwound == ["OID3", "OID4"] and len(c.calls) == 5
+    # no retry, no opposite order for anything, no further leg: the hedges are not sold
+    assert len(c.calls) == 3 and r.needs_reconcile == ["OID0", "OID1"]
 
 
 def test_order_state_unknown_without_orderid_records_symbol(tmp_path):
     exc = OrderStateUnknown("lost", orderid=None, mode=None, status_code=None)
     c = RecClient({0: exc})
     r = make(tmp_path, c).submit(GROUP, product="NRML", pricetype="MARKET")
-    assert r.unknown == ["NIFTY"] and r.unwound == [] and len(c.calls) == 1
+    assert r.unknown == ["NIFTY"] and r.needs_reconcile == [] and len(c.calls) == 1
 
 
 def test_unusable_order_id_is_treated_as_unknown(tmp_path):
@@ -463,30 +484,46 @@ def test_unusable_order_id_is_treated_as_unknown(tmp_path):
         assert r.unknown == ["NIFTY"] and len(c.calls) == 1 and r.order_ids == []
 
 
-def test_unwind_order_state_unknown_goes_to_unknown_and_unwind_failed(tmp_path):
-    exc = OrderStateUnknown("lost", orderid="U9", mode="analyze", status_code=502)
-    c = RecClient({1: RuntimeError("leg"), 2: exc})
-    r = make(tmp_path, c).submit(GROUP, product="NRML", pricetype="MARKET")
-    assert r.unknown == ["U9"] and r.unwind_failed == ["NIFTY"] and r.unwound == []
-    assert len(c.calls) == 3  # the unwind is not retried either
+class CountingBrokenKill(KillSwitch):
+    def __init__(self, path):
+        super().__init__(path)
+        self.engage_calls = []
+
+    def engage(self, reason):
+        self.engage_calls.append(reason)
+        raise OSError("disk full")
 
 
-def test_engage_failure_still_unwinds_and_latches_router(tmp_path):
-    class BrokenKill(KillSwitch):
-        def engage(self, reason):
-            raise OSError("disk full")
-
-    c = RecClient({1: RuntimeError("leg")})
-    rt = make(tmp_path, c, ks=BrokenKill(tmp_path / "KILL"))
+def test_engage_failure_latches_and_later_submits_retry_engage(tmp_path, caplog):
+    ks = CountingBrokenKill(tmp_path / "KILL")
+    c = RecClient({1: BrokerError("leg")})
+    rt = make(tmp_path, c, ks=ks)
     r = rt.submit(GROUP, product="NRML", pricetype="MARKET")
     assert not r.sent and "kill_switch_engage_failed" in r.reasons
-    assert r.unwound == ["OID2"]
-    n = len(c.calls)
-    r2 = rt.submit(GROUP, product="NRML", pricetype="MARKET")
-    assert not r2.sent and r2.reasons == ["kill_switch"] and len(c.calls) == n
+    assert r.needs_reconcile == ["OID0"] and len(c.calls) == 2  # nothing more sent
+    assert ks.engage_calls == ["leg_failure"]
+    for i in range(2):
+        with caplog.at_level(logging.WARNING, logger="trader.router"):
+            r2 = rt.submit(GROUP, product="NRML", pricetype="MARKET")
+        assert not r2.sent and "kill_switch" in r2.reasons and len(c.calls) == 2
+        assert len(ks.engage_calls) == 2 + i  # engage retried on every refused submit
+        assert any("latched" in m.getMessage() for m in caplog.records)
 
 
-def test_kill_switch_engaged_mid_group_stops_and_unwinds(tmp_path):
+def test_latch_holds_even_after_engage_starts_working(tmp_path):
+    ks = CountingBrokenKill(tmp_path / "KILL")
+    c = RecClient({1: BrokerError("leg")})
+    rt = make(tmp_path, c, ks=ks)
+    rt.submit(GROUP, product="NRML", pricetype="MARKET")
+    ks.engage = KillSwitch.engage.__get__(ks)  # disk recovers
+    r = rt.submit(GROUP, product="NRML", pricetype="MARKET")
+    assert not r.sent and ks.is_engaged() and len(c.calls) == 2
+    ks.owner_clear()  # even a cleared flag does not reopen a latched router
+    r = rt.submit(GROUP, product="NRML", pricetype="MARKET")
+    assert not r.sent and r.reasons[0] == "kill_switch" and len(c.calls) == 2
+
+
+def test_kill_switch_engaged_mid_group_stops(tmp_path):
     ks = KillSwitch(tmp_path / "KILL")
 
     def first(leg, kw):
@@ -496,7 +533,7 @@ def test_kill_switch_engaged_mid_group_stops_and_unwinds(tmp_path):
     c = RecClient({0: first})
     r = make(tmp_path, c, ks=ks).submit(GROUP, product="NRML", pricetype="MARKET")
     assert not r.sent and r.reasons == ["kill_switch"]
-    assert sides(c) == [("BUY", "CE"), ("SELL", "CE")] and r.unwound == ["OID1"]
+    assert len(c.calls) == 1 and r.needs_reconcile == ["OID0"]
     assert ks.reason() == "owner"
 
 
@@ -505,11 +542,11 @@ def test_interrupt_mid_group_engages_kill_and_reraises(tmp_path):
     rt = make(tmp_path, c)
     with pytest.raises(KeyboardInterrupt):
         rt.submit(GROUP, product="NRML", pricetype="MARKET")
-    assert rt.killswitch.reason() == "interrupted"
+    assert rt.killswitch.reason() == "interrupted" and len(c.calls) == 2
 
 
 def test_kill_engage_is_logged_with_group_context(tmp_path, caplog):
-    c = RecClient({1: RuntimeError("boom")})
+    c = RecClient({1: BrokerError("boom")})
     with caplog.at_level(logging.WARNING, logger="trader.router"):
         make(tmp_path, c).submit(GROUP, product="NRML", pricetype="MARKET")
     msgs = [r.getMessage() for r in caplog.records if r.name == "trader.router"]
@@ -517,3 +554,27 @@ def test_kill_engage_is_logged_with_group_context(tmp_path, caplog):
     assert hit, msgs
     assert "strategy='ic'" in hit[0] and "NIFTY" in hit[0] and "24510" in hit[0]
     assert "apikey" not in " ".join(msgs).lower()
+
+
+def test_needs_reconcile_is_logged(tmp_path, caplog):
+    c = RecClient({1: BrokerError("boom")})
+    with caplog.at_level(logging.WARNING, logger="trader.router"):
+        make(tmp_path, c).submit(GROUP, product="NRML", pricetype="MARKET")
+    assert any("OID0" in r.getMessage() and r.levelno == logging.CRITICAL
+               for r in caplog.records if r.name == "trader.router")
+
+
+# ---------------------------------------------------------------- shared error types
+
+
+def test_error_types_live_in_broker_errors_and_are_shared():
+    for name in ("BrokerError", "OrderStateUnknown", "PaperModeError", "LiveModeError"):
+        assert getattr(openalgo_mod, name) is getattr(errors_mod, name)
+        assert getattr(errors_mod, name).__module__ == "trader.broker.errors"
+    assert issubclass(OrderStateUnknown, BrokerError)
+    e = OrderStateUnknown("m", orderid="1", mode="live", status_code=502)
+    assert (e.orderid, e.mode, e.status_code, str(e)) == ("1", "live", 502, "m")
+
+
+def test_router_uses_shared_error_types():
+    assert router_mod.OrderStateUnknown is errors_mod.OrderStateUnknown

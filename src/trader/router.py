@@ -6,23 +6,28 @@ validation (product, price type, limit prices, whole-number quantities). Then ea
 BUY legs first so a hedge exists before the short leg, goes through the one shared
 ``Throttle`` and then the client.
 
-Failure handling once anything may have been sent:
-- ``OrderStateUnknown`` (an order MAY exist): kill switch ``order_state_unknown``, no retry,
-  no blind opposite order for that leg; it goes in ``RouteResult.unknown`` (orderid, or the
-  symbol when there is none) for order-book reconciliation.
-- Any other exception from the client or the throttle: kill switch ``leg_failure`` (plus the
-  reason ``throttle_failure`` when the throttle raised).
-- The kill switch found engaged between legs (someone else pulled it): stop.
-In every case sending stops and the legs the broker confirmed are closed at once, newest
-first, with opposite MARKET orders through the same throttle and without pre-trade checks
-(closing only reduces risk). Closing ids go in ``unwound``. A close that fails goes in
-``unwind_failed`` (symbol); a close that itself ends in ``OrderStateUnknown`` goes in BOTH
-``unknown`` (an order of unknown state exists) and ``unwind_failed`` (the original leg may
-still be open). Nothing that was sent is ever left unreported.
+Failure handling once anything may have been sent. The router NEVER sends a closing or
+opposite order, and never retries or re-places a leg: the broker accepting an order does
+not mean it filled, so an automatic close could open a new naked position, and selling a
+hedge while a short leg's state is unknown could leave a naked short. On the first problem
+it stops sending at once, engages the kill switch and returns ``sent=False``:
+- ``ValueError``, ``PaperModeError``, ``LiveModeError`` or a plain ``BrokerError`` (exact
+  types only: no order exists): reason ``leg_failure``.
+- ``OrderStateUnknown``, or ANY other exception type (subclasses of the types above
+  included): an order may exist. Reason ``order_state_unknown``; the leg goes in
+  ``unknown`` (its orderid, or the symbol when there is none). A client reply with no
+  usable order id is handled the same way.
+- The throttle raised: reasons ``leg_failure`` and ``throttle_failure``.
+- The kill switch found engaged between legs (someone else pulled it): reason
+  ``kill_switch``.
+Every order id the broker confirmed in this group goes in ``needs_reconcile`` and is
+logged at CRITICAL, so Plan 04 alerting and its reconciler (read the order book, cancel
+unfilled orders, close only filled quantity) can act on it.
 
-If ``KillSwitch.engage()`` itself raises, the router still unwinds, adds the reason
-``kill_switch_engage_failed`` and latches itself shut in memory, so later submits are
-refused even though the flag file could not be written.
+If ``KillSwitch.engage()`` itself raises, the router adds the reason
+``kill_switch_engage_failed`` and latches itself shut in memory. Every later submit is
+refused and retries ``engage()`` (logged); the latch holds until process restart, even if
+the flag is later written or cleared.
 
 ``sent=True`` means the broker ACCEPTED every leg, not that they filled.
 """
@@ -34,7 +39,13 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from trader.broker.openalgo import PRODUCTS, OrderStateUnknown
+from trader.broker.errors import (
+    BrokerError,
+    LiveModeError,
+    OrderStateUnknown,
+    PaperModeError,
+)
+from trader.broker.openalgo import PRODUCTS
 from trader.broker.throttle import Throttle
 from trader.config import Instrument, RiskConfig
 from trader.models import Leg, OrderGroup
@@ -47,6 +58,8 @@ log = logging.getLogger(__name__)
 # Price types the router can send correctly. SL/SL-M need a trigger price the model does
 # not carry yet, so they are refused rather than sent with trigger_price=0.
 ROUTER_PRICETYPES = frozenset({"MARKET", "LIMIT"})
+# Exceptions that mean NO order exists (exact types only; a subclass may be anything).
+_NO_ORDER_ERRORS = frozenset({ValueError, PaperModeError, LiveModeError, BrokerError})
 # A future equity timestamp within this slack (seconds) is tolerated as clock jitter.
 _FUTURE_SLACK_S = 1.0
 
@@ -56,8 +69,7 @@ class RouteResult:
     sent: bool
     order_ids: list[str] = field(default_factory=list)
     reasons: list[str] = field(default_factory=list)
-    unwound: list[str] = field(default_factory=list)
-    unwind_failed: list[str] = field(default_factory=list)
+    needs_reconcile: list[str] = field(default_factory=list)
     unknown: list[str] = field(default_factory=list)
 
 
@@ -159,6 +171,12 @@ class OrderRouter:
             return self._submit(group, product, pricetype)
 
     def _submit(self, group: OrderGroup, product: str, pricetype: str) -> RouteResult:
+        if self._latched:
+            result = RouteResult(False, reasons=["kill_switch"])
+            log.critical("router latched shut (kill switch could not be written); "
+                         "retrying engage, refusing %s", _describe(group))
+            self._engage("router_latched", group, result)
+            return result
         if self._killed():
             return RouteResult(False, reasons=["kill_switch"])
         if not self._equity_fresh():
@@ -174,10 +192,9 @@ class OrderRouter:
             return RouteResult(False, reasons=reasons)
 
         result = RouteResult(False)
-        sent: list[tuple[Leg, dict]] = []  # legs the broker confirmed, in send order
         try:
             for leg, kw in orders:
-                if sent and self._killed():
+                if result.order_ids and self._killed():
                     result.reasons.append("kill_switch")
                     break
                 try:
@@ -190,38 +207,48 @@ class OrderRouter:
                 try:
                     oid = self.client.place_order(leg, **kw)
                 except OrderStateUnknown as exc:
-                    result.unknown.append(exc.orderid or leg.symbol)
-                    result.reasons.append("order_state_unknown")
-                    self._engage("order_state_unknown", group, result)
+                    self._unknown(exc.orderid or leg.symbol, leg, group, result)
                     break
-                except Exception:
-                    log.exception("leg failed: %s %s", leg.side, leg.symbol)
-                    result.reasons.append("leg_failure")
-                    self._engage("leg_failure", group, result)
+                except Exception as exc:  # noqa: BLE001  (unknown type => order may exist)
+                    if type(exc) in _NO_ORDER_ERRORS:
+                        log.error("leg refused (no order): %s %s: %s",
+                                  leg.side, leg.symbol, type(exc).__name__)
+                        result.reasons.append("leg_failure")
+                        self._engage("leg_failure", group, result)
+                    else:
+                        log.critical("leg failed with %s: an order may exist for %s %s",
+                                     type(exc).__name__, leg.side, leg.symbol)
+                        self._unknown(leg.symbol, leg, group, result)
                     break
                 if not isinstance(oid, str) or not oid:
                     # The client returned, so an order may exist, but there is no id to
-                    # track or close it by: same handling as OrderStateUnknown.
+                    # track it by: same handling as OrderStateUnknown.
                     log.critical("no usable order id for %s %s: %r", leg.side, leg.symbol, oid)
-                    result.unknown.append(leg.symbol)
-                    result.reasons.append("order_state_unknown")
-                    self._engage("order_state_unknown", group, result)
+                    self._unknown(leg.symbol, leg, group, result)
                     break
                 result.order_ids.append(oid)
-                sent.append((leg, kw))
             else:
                 result.sent = True
                 return result
         except BaseException:
-            # KeyboardInterrupt/SystemExit mid-group: no unwind during shutdown, but stop
-            # all further trading and say what is open.
+            # KeyboardInterrupt/SystemExit mid-group: stop all further trading and say
+            # what is open.
             log.critical("interrupted mid-group %s; confirmed order ids %s",
                          _describe(group), result.order_ids)
             self._engage("interrupted", group, result)
             raise
-        self._unwind(sent, group, result)
+        result.needs_reconcile = list(result.order_ids)
+        if result.needs_reconcile or result.unknown:
+            log.critical("group stopped %s: needs_reconcile=%s unknown=%s",
+                         _describe(group), result.needs_reconcile, result.unknown)
         result.reasons = list(dict.fromkeys(result.reasons))
         return result
+
+    def _unknown(self, ref: str, leg: Leg, group: OrderGroup, result: RouteResult) -> None:
+        log.critical("order state unknown for %s %s (ref=%s)", leg.side, leg.symbol, ref)
+        result.unknown.append(ref)
+        result.reasons.append("order_state_unknown")
+        self._engage("order_state_unknown", group, result)
 
     def _engage(self, reason: str, group: OrderGroup, result: RouteResult) -> None:
         log.critical("kill switch engage: reason=%r %s", reason, _describe(group))
@@ -231,31 +258,3 @@ class OrderRouter:
             log.exception("kill switch engage FAILED (reason=%r); router latched shut", reason)
             self._latched = True
             result.reasons.append("kill_switch_engage_failed")
-
-    def _unwind(self, sent: list[tuple[Leg, dict]], group: OrderGroup,
-                result: RouteResult) -> None:
-        """Close confirmed legs, newest first. Risk-reducing, so no pre-trade check."""
-        for leg, kw in reversed(sent):
-            opposite = leg.model_copy(
-                update={"side": "SELL" if leg.side == "BUY" else "BUY", "price": None})
-            try:
-                self.throttle.acquire()
-                oid = self.client.place_order(
-                    opposite, strategy=f"{group.strategy}:unwind", product=kw["product"],
-                    pricetype="MARKET", quantity=kw["quantity"])
-            except OrderStateUnknown as exc:
-                log.critical("unwind of %s %s: order state unknown", leg.side, leg.symbol)
-                result.unknown.append(exc.orderid or leg.symbol)
-                result.unwind_failed.append(leg.symbol)
-                self._engage("order_state_unknown", group, result)
-                continue
-            except Exception:
-                log.exception("unwind of %s %s failed", leg.side, leg.symbol)
-                result.unwind_failed.append(leg.symbol)
-                continue
-            if not isinstance(oid, str) or not oid:
-                log.critical("unwind of %s %s: no usable order id %r", leg.side, leg.symbol, oid)
-                result.unknown.append(leg.symbol)
-                result.unwind_failed.append(leg.symbol)
-                continue
-            result.unwound.append(oid)

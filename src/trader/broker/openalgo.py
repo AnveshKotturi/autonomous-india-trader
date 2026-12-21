@@ -51,6 +51,7 @@ from collections.abc import Mapping
 
 import httpx
 
+from trader.broker.errors import BrokerError, LiveModeError, OrderStateUnknown, PaperModeError
 from trader.models import Leg
 
 # httpx/httpcore DEBUG logs can include request details, and request bodies carry the API
@@ -86,30 +87,6 @@ _PRIVATE_NETS = tuple(
 # the send started (read/write timeout, reset, protocol error, unknown) may have reached
 # the broker.
 _NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.UnsupportedProtocol)
-
-
-class LiveModeError(RuntimeError):
-    pass
-
-
-class BrokerError(RuntimeError):
-    pass
-
-
-class PaperModeError(RuntimeError):
-    pass
-
-
-class OrderStateUnknown(BrokerError):
-    """An order may exist at the broker. Reconcile/cancel using ``orderid``; never retry."""
-
-    def __init__(
-        self, message: str, *, orderid: str | None, mode: str | None, status_code: int | None
-    ):
-        super().__init__(message)
-        self.orderid = orderid
-        self.mode = mode
-        self.status_code = status_code
 
 
 def assert_http_logging_safe() -> None:
