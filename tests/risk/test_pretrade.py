@@ -186,3 +186,138 @@ def test_all_reasons_reported_together():
     assert {"trading_stopped", "averaging_down_banned", "max_lots",
             "missing_stop_or_atr", "margin_cap"} <= set(d.reasons)
     assert len(d.reasons) == len(set(d.reasons))
+
+
+# --- Fix round 1 -------------------------------------------------------------------------
+
+INST_R1 = {
+    **INST,
+    "BANKNIFTY": Instrument(symbol="BANKNIFTY", exchange="NFO", kind="OPT", lot_size=35),
+    "GOLDGUINEA": Instrument(symbol="GOLDGUINEA", exchange="MCX", kind="FUT", lot_size=1),
+    "BTCUSD": Instrument(symbol="BTCUSD", exchange="CRYPTO", kind="FUT", lot_size=0.001),
+}
+CFG_R1 = CFG.model_copy(update={"max_lots": {"GOLDPETAL": 5, "GOLDGUINEA": 5, "NIFTY": 2,
+                                             "BANKNIFTY": 1, "BTCUSD": 5}})
+
+
+def test_float_overflow_in_premium_fails_closed():
+    # Reviewer's probe: 1e308 premiums overflow to inf - inf = nan; nan used to compare False
+    # against the limit and the group was allowed.
+    e = "2027-01-05"
+    legs = [
+        Leg(symbol="NIFTY", exchange="NFO", side="SELL", lots=2, option_type="CE",
+            strike=24500, expiry=e, price=1e308),
+        Leg(symbol="NIFTY", exchange="NFO", side="BUY", lots=2, option_type="CE",
+            strike=24500, expiry=e, price=1e308),
+        Leg(symbol="BANKNIFTY", exchange="NFO", side="SELL", lots=1, option_type="PE",
+            strike=50000, expiry=e),
+        Leg(symbol="BANKNIFTY", exchange="NFO", side="BUY", lots=1, option_type="PE",
+            strike=100, expiry=e),
+    ]
+    assert structural_max_loss(legs, INST_R1) is None
+    d = check(OrderGroup(strategy="x", defined_max_loss_inr=500, legs=legs), CFG_R1, INST_R1, st(), 0)
+    assert not d.allowed and "unverifiable_option_risk" in d.reasons
+
+
+def test_overflowing_futures_risk_fails_closed():
+    # stop + 3*atr overflows to inf; must reject, never compare its way to "allowed".
+    d = check(fut("GOLDPETAL", 1, 1e308, 1e308), CFG_R1, INST_R1, st(), 0)
+    assert not d.allowed and "trade_risk_exceeds_limit" in d.reasons
+
+
+def test_multi_symbol_futures_group_rejected():
+    g = OrderGroup(strategy="x", stop_distance=1, atr=1, legs=[
+        Leg(symbol="GOLDPETAL", exchange="MCX", side="BUY", lots=1),
+        Leg(symbol="GOLDGUINEA", exchange="MCX", side="BUY", lots=1)])
+    d = check(g, CFG_R1, INST_R1, st(), 0)
+    assert not d.allowed and "multi_symbol_futures_group" in d.reasons
+
+
+def test_non_inr_instrument_rejected():
+    g = OrderGroup(strategy="x", stop_distance=1, atr=1, legs=[
+        Leg(symbol="BTCUSD", exchange="CRYPTO", side="BUY", lots=1)])
+    d = check(g, CFG_R1, INST_R1, st(), 0)
+    assert not d.allowed and "non_inr_instrument" in d.reasons
+
+
+def test_max_lots_summed_per_symbol_and_side():
+    g = OrderGroup(strategy="x", stop_distance=1, atr=1, legs=[
+        Leg(symbol="GOLDPETAL", exchange="MCX", side="BUY", lots=5),
+        Leg(symbol="GOLDPETAL", exchange="MCX", side="BUY", lots=5)])
+    assert "max_lots" in check(g, CFG_R1, INST_R1, st(), 0).reasons
+
+
+def test_condor_with_one_lot_per_leg_within_max_lots():
+    # NIFTY is missing from CFG.max_lots, so its cap is 1. A 1-lot condor has one lot per
+    # (side, option type), so it fits; calls and puts are counted apart.
+    d = check(condor(), CFG, INST, st(), 0)
+    assert d.allowed, d.reasons
+
+
+def test_option_lots_summed_across_strikes():
+    # Every leg is 1 lot, but there are 2 short call lots and 2 long call lots > cap 1.
+    g = OrderGroup(strategy="x", defined_max_loss_inr=100, legs=[
+        opt("SELL", "CE", 24500), opt("SELL", "CE", 24510),
+        opt("BUY", "CE", 24520), opt("BUY", "CE", 24530)])
+    assert "max_lots" in check(g, CFG, INST, st(), 0).reasons
+
+
+def test_empty_group_rejected():
+    d = check(OrderGroup(strategy="x", legs=[]), CFG, INST, st(), 0)
+    assert not d.allowed and "empty_group" in d.reasons
+
+
+def test_exchange_mismatch_rejected():
+    g = OrderGroup(strategy="x", stop_distance=1, atr=1, legs=[
+        Leg(symbol="GOLDPETAL", exchange="NSE", side="BUY", lots=1)])
+    d = check(g, CFG, INST, st(), 0)
+    assert not d.allowed and "exchange_mismatch" in d.reasons
+
+
+def test_check_fails_closed_if_computed_option_risk_is_nan(monkeypatch):
+    # Defence in depth: even if structural_max_loss ever returns a non-finite number,
+    # check() must reject rather than let a False comparison allow the trade.
+    from trader.risk import pretrade
+    monkeypatch.setattr(pretrade, "structural_max_loss", lambda legs, inst: float("nan"))
+    d = check(condor(), CFG, INST, st(), 0)
+    assert not d.allowed and "trade_risk_exceeds_limit" in d.reasons
+
+
+def test_invalid_equity_alone_does_not_add_margin_cap():
+    s = st()
+    s.equity = float("nan")
+    d = check(fut("GOLDPETAL", 1, 1, 1), CFG, INST, s, 0)
+    assert d.reasons == ("invalid_equity",)
+
+
+def test_invalid_equity_with_invalid_margin_reports_both():
+    s = st()
+    s.equity = float("nan")
+    d = check(fut("GOLDPETAL", 1, 1, 1), CFG, INST, s, float("nan"))
+    assert set(d.reasons) == {"invalid_equity", "margin_cap"}
+
+
+def test_every_reason_code_in_check_source_is_registered():
+    import ast
+    import inspect
+
+    from trader.risk import pretrade
+    tree = ast.parse(inspect.getsource(pretrade))
+    emitted = {
+        node.args[0].value for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "append" and node.args
+        and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)
+    }
+    assert emitted == set(pretrade.REASONS)
+
+
+def test_reasons_emitted_across_suite_are_registered():
+    # Every decision the suite produces, through the real check(), uses only registered codes.
+    from trader.risk import pretrade
+    groups = [condor(), condor(None), condor(2500.0), fut("GOLDPETAL", 6, None, None),
+              OrderGroup(strategy="x", legs=[]),
+              OrderGroup(strategy="x", legs=[Leg(symbol="XYZ", exchange="NSE", side="BUY", lots=1)])]
+    for g in groups:
+        for s in (st(), st(halted=True)):
+            assert set(check(g, CFG, INST, s, float("nan")).reasons) <= pretrade.REASONS
