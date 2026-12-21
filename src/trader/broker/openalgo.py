@@ -22,6 +22,10 @@ Exception contract for ``place_order`` (the OrderRouter relies on it):
 - ``ValueError``, ``PaperModeError``, ``LiveModeError`` and a plain ``BrokerError`` mean NO
   order exists: either nothing was sent, or OpenAlgo explicitly refused it (a JSON
   ``status: "error"`` reply with HTTP 200 or 4xx, HTTP 429, or a semi-auto queue reply).
+  A semi-auto queue reply is one with no ``orderid`` at all and either
+  ``mode == "semi_auto"`` or a non-empty string ``pending_order_id``. A reply carrying any
+  ``orderid`` is never classed as "no order": next to a semi-auto signal it is
+  ``OrderStateUnknown``, and an empty/null ``pending_order_id`` is ignored.
 - ``OrderStateUnknown`` (a ``BrokerError`` subclass, so catch it first) means an order MAY
   exist: the request may have reached the broker and the reply was lost, failed or did not
   match the mode. It carries ``orderid`` (``None`` if the reply had none), the reply
@@ -41,6 +45,8 @@ import ipaddress
 import logging
 import math
 import os
+import re
+import socket
 from collections.abc import Mapping
 
 import httpx
@@ -141,17 +147,41 @@ class _Secret:
 
 def _price_str(name: str, value: object) -> str:
     """Validate a price and format it as a plain decimal with at most 2 places."""
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int | float)
-        or not math.isfinite(value)
-        or value < 0
-    ):
-        raise ValueError(f"{name} must be a finite number >= 0, got {value!r}")
+    bad = ValueError(f"{name} must be a finite number >= 0, got {value!r}")
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise bad
+    if isinstance(value, int):
+        # A huge int overflows float(); a large one may round. Both are refused.
+        try:
+            as_float = float(value)
+        except OverflowError:
+            raise bad from None
+        if int(as_float) != value:
+            raise bad
+    if not math.isfinite(value) or value < 0:
+        raise bad
     rounded = round(float(value), 2) + 0.0  # + 0.0 turns -0.0 into 0.0
     if abs(value - rounded) > 1e-9:
         raise ValueError(f"{name} must have at most 2 decimal places, got {value!r}")
     return f"{rounded:.2f}".rstrip("0").rstrip(".")
+
+
+_LABEL = re.compile(r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?", re.IGNORECASE)
+
+
+def _is_name_label(host: str) -> bool:
+    """A single DNS label that starts with a letter and no resolver reads as an IPv4.
+
+    glibc's inet_aton accepts forms such as ``134744072`` or ``0x08080808`` (8.8.8.8), so
+    a dot-free host is only trusted as a private service name when it is plainly a name.
+    """
+    if not _LABEL.fullmatch(host):
+        return False
+    try:
+        socket.inet_aton(host)
+    except OSError:
+        return True
+    return False
 
 
 def _check_base_url(base_url: object) -> str:
@@ -167,7 +197,7 @@ def _check_base_url(base_url: object) -> str:
         except ValueError:
             ip = None
         private = ip is not None and any(ip in net for net in _PRIVATE_NETS)
-        single_label = ip is None and "." not in url.host
+        single_label = ip is None and _is_name_label(url.host)
         if not (private or single_label):
             raise ValueError(
                 "plain http sends the API key in cleartext: use https, or http only to"
@@ -330,6 +360,7 @@ class OpenAlgoClient:
         # Validate everything before any request is sent.
         if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity <= 0:
             raise ValueError(f"quantity must be a positive int, got {quantity!r}")
+        quantity_s = str(quantity)  # raises ValueError past the int-to-str digit limit
         price_s = _price_str("price", price)
         trigger_s = _price_str("trigger_price", trigger_price)
         if not isinstance(strategy, str) or not strategy:
@@ -350,7 +381,7 @@ class OpenAlgoClient:
                 "exchange": leg.exchange,
                 "pricetype": pricetype,
                 "product": product,
-                "quantity": str(quantity),
+                "quantity": quantity_s,
                 "price": price_s,
                 "trigger_price": trigger_s,
             },
@@ -374,18 +405,36 @@ class OpenAlgoClient:
 
         raw_mode = data.get("mode")
         mode = self._redact(raw_mode) if isinstance(raw_mode, str) else None
-        if mode == "semi_auto" or "pending_order_id" in data:
-            pending = data.get("pending_order_id")
-            pending = pending if isinstance(pending, str | int) else None
-            raise BrokerError(
-                self._redact(
-                    f"{path}: semi-auto mode queued the order for approval (pending_order_id="
-                    f"{pending!r}); no broker order was placed. Reject it in OpenAlgo."
-                )
-            )
-        oid = data.get("orderid")
-        oid = str(oid) if isinstance(oid, str | int) and not isinstance(oid, bool) else None
+        raw_oid = data.get("orderid")
+        oid = (
+            str(raw_oid)
+            if isinstance(raw_oid, str | int) and not isinstance(raw_oid, bool)
+            else None
+        )
         oid = oid or None
+        has_oid = raw_oid is not None and raw_oid != ""  # any orderid at all, even unusable
+        pending = data.get("pending_order_id")
+        has_pending = pending is not None and pending != ""
+        if mode == "semi_auto" or has_pending:
+            if has_oid:
+                # A semi-auto signal next to an orderid is contradictory: an order may exist.
+                raise self._unknown(
+                    "reply has both an orderid and a semi-auto/pending_order_id signal",
+                    orderid=oid,
+                    mode=mode,
+                    status_code=code,
+                )
+            if mode == "semi_auto" or (isinstance(pending, str) and pending.strip()):
+                shown = pending if isinstance(pending, str | int) else None
+                raise BrokerError(
+                    self._redact(
+                        f"{path}: semi-auto mode queued the order for approval"
+                        f" (pending_order_id={shown!r}); no broker order was placed."
+                        " Reject it in OpenAlgo."
+                    )
+                )
+            # Any other pending_order_id value without an orderid falls through to the
+            # checks below, which end in OrderStateUnknown.
         if code != 200:
             raise self._unknown(
                 "success reply with unexpected HTTP status",

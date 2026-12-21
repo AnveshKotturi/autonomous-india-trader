@@ -41,9 +41,7 @@ def analyzer(on=True):
 
 def order_route(**extra):
     body = {"status": "success", "orderid": "42", **extra}
-    return respx.post(f"{URL}/api/v1/placeorder").mock(
-        return_value=httpx.Response(200, json=body)
-    )
+    return respx.post(f"{URL}/api/v1/placeorder").mock(return_value=httpx.Response(200, json=body))
 
 
 def place(c, **kw):
@@ -758,3 +756,135 @@ def test_semi_auto_reply_is_plain_broker_error(live, body):
         place(client(live=live, env=LIVE_ENV if live else None))
     _exact_broker_error(e)
     assert "semi" in str(e.value).lower()
+
+
+# --- fix round 2 -----------------------------------------------------------------------
+# 1. a reply carrying an orderid is never "no order exists", whatever pending_order_id says
+
+
+@pytest.mark.parametrize(
+    ("live", "body"),
+    [
+        (
+            True,
+            {"status": "success", "orderid": "REAL-1", "mode": "live", "pending_order_id": None},
+        ),
+        (True, {"status": "success", "orderid": "REAL-2", "pending_order_id": ""}),
+        (True, {"status": "success", "orderid": 77, "mode": "live", "pending_order_id": None}),
+        (
+            False,
+            {"status": "success", "orderid": "SIM-3", "mode": "analyze", "pending_order_id": None},
+        ),
+        (
+            False,
+            {"status": "success", "orderid": "SIM-4", "mode": "analyze", "pending_order_id": ""},
+        ),
+    ],
+)
+@respx.mock
+def test_empty_pending_order_id_with_orderid_is_a_normal_order(live, body):
+    analyzer(not live)
+    respx.post(f"{URL}/api/v1/placeorder").mock(return_value=httpx.Response(200, json=body))
+    assert place(client(live=live, env=LIVE_ENV if live else None)) == str(body["orderid"])
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"status": "success", "orderid": "X-1", "mode": "semi_auto"},
+        {"status": "success", "orderid": "X-1", "mode": "semi_auto", "pending_order_id": "p-1"},
+        {"status": "success", "orderid": "X-1", "pending_order_id": "p-1"},
+        {"status": "success", "orderid": "X-1", "pending_order_id": 5},
+    ],
+)
+@pytest.mark.parametrize("live", [False, True])
+@respx.mock
+def test_semi_auto_signal_with_orderid_is_state_unknown(live, body):
+    analyzer(not live)
+    respx.post(f"{URL}/api/v1/placeorder").mock(return_value=httpx.Response(200, json=body))
+    with pytest.raises(OrderStateUnknown) as e:
+        place(client(live=live, env=LIVE_ENV if live else None))
+    assert e.value.orderid == "X-1"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"status": "success", "pending_order_id": None},
+        {"status": "success", "pending_order_id": ""},
+        {"status": "success", "pending_order_id": 123},
+        {"status": "success", "orderid": True, "pending_order_id": "p-1"},
+        {"status": "success", "orderid": ["x"], "mode": "semi_auto"},
+        {"status": "success", "orderid": 0, "mode": "semi_auto"},
+    ],
+)
+@pytest.mark.parametrize("live", [False, True])
+@respx.mock
+def test_ambiguous_pending_reply_is_state_unknown(live, body):
+    analyzer(not live)
+    respx.post(f"{URL}/api/v1/placeorder").mock(return_value=httpx.Response(200, json=body))
+    with pytest.raises(OrderStateUnknown):
+        place(client(live=live, env=LIVE_ENV if live else None))
+
+
+# 2. single-label http hosts must be names, not numeric/hex IPv4 forms
+
+
+@pytest.mark.parametrize(
+    "base",
+    [
+        "http://134744072",
+        "http://2130706433",
+        "http://0x08080808",
+        "http://0X08080808",
+        "http://0",
+        "http://1abc",
+        "http://-openalgo",
+        "http://openalgo-",
+        "http://open_algo",
+    ],
+)
+def test_numeric_or_odd_single_label_http_host_rejected(base):
+    with pytest.raises(ValueError):
+        OpenAlgoClient(base, KEY, live=False, env={}, http=httpx.Client())
+
+
+@pytest.mark.parametrize(
+    "base", ["http://openalgo", "http://OpenAlgo:5000", "http://open-algo2", "http://localhost"]
+)
+def test_named_single_label_http_host_allowed(base):
+    OpenAlgoClient(base, KEY, live=False, env={}, http=httpx.Client())
+
+
+# 3. huge or inexact integers are a ValueError before any request
+
+
+@pytest.mark.parametrize(
+    "val",
+    [10**400, -(10**400), 10**20 + 1, 2**53 + 1],
+    ids=["1e400", "-1e400", "1e20+1", "2**53+1"],
+)
+@pytest.mark.parametrize("field", ["price", "trigger_price"])
+@respx.mock
+def test_huge_int_price_is_value_error_before_any_request(field, val):
+    a = analyzer(True)
+    order = order_route(mode="analyze")
+    with pytest.raises(ValueError):
+        place(client(), **{field: val})
+    assert not a.called and not order.called
+
+
+@respx.mock
+def test_quantity_too_long_to_format_is_value_error_before_any_request():
+    import sys
+
+    a = analyzer(True)
+    order = order_route(mode="analyze")
+    old = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(4300)
+    try:
+        with pytest.raises(ValueError):
+            place(client(), quantity=10**5000)
+    finally:
+        sys.set_int_max_str_digits(old)
+    assert not a.called and not order.called
