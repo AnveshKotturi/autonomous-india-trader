@@ -157,29 +157,44 @@ def test_failed_sleep_does_not_consume_slot_or_deadlock():
 def test_threads_are_spaced_with_real_clock():
     rate = 10.0
     interval = 1.0 / rate
-    th = Throttle(rate)
-    stamps: list[float] = []
-    stamps_lock = threading.Lock()
+    # Record what the throttle itself sees. Every clock read and sleep happens while the
+    # throttle holds its lock, so the event log is serialized: a clock read that is not
+    # followed by a sleep is the read the throttle granted on.
+    events: list[tuple[str, float]] = []
+
+    def clock():
+        t = time.monotonic()
+        events.append(("clock", t))
+        return t
+
+    def sleep(d):
+        events.append(("sleep", d))
+        time.sleep(d)
+
+    th = Throttle(rate, clock=clock, sleep=sleep)
     barrier = threading.Barrier(5)
 
     def worker():
         barrier.wait()
         for _ in range(3):
             th.acquire()
-            with stamps_lock:
-                stamps.append(time.monotonic())
 
-    threads = [threading.Thread(target=worker) for _ in range(5)]
+    threads = [threading.Thread(target=worker, daemon=True) for _ in range(5)]
     started = time.monotonic()
     for t in threads:
         t.start()
     for t in threads:
         t.join(timeout=10)
     elapsed = time.monotonic() - started
+    for t in threads:
+        assert not t.is_alive(), "worker still blocked: throttle deadlocked"
 
-    assert len(stamps) == 15
-    stamps.sort()
-    gaps = [b - a for a, b in itertools.pairwise(stamps)]
-    tolerance = 0.03  # timestamp-recording jitter after the grant
-    assert min(gaps) >= interval - tolerance, gaps
+    grants = [
+        t
+        for i, (kind, t) in enumerate(events)
+        if kind == "clock" and (i + 1 == len(events) or events[i + 1][0] != "sleep")
+    ]
+    assert len(grants) == 15
+    for a, b in itertools.pairwise(grants):
+        assert b >= a + interval, (a, b)  # same comparison the throttle makes, no tolerance
     assert elapsed < 2.5
