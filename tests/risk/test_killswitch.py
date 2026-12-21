@@ -166,3 +166,111 @@ def test_owner_clear_removes_hand_touched(tmp_path):
     f.touch()
     KillSwitch(f).owner_clear()
     assert not os.path.lexists(f)
+
+
+# ---- fix round 1 ----
+
+
+def test_engage_writes_flag_when_first_lstat_is_flaky(tmp_path, monkeypatch):
+    """A transient lstat error must never turn engage() into a silent no-op."""
+    f = tmp_path / "KILL"
+    real = os.lstat
+    calls = {"n": 0}
+
+    def flaky(p, *a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise PermissionError("transient")
+        return real(p, *a, **k)
+
+    monkeypatch.setattr(ks_mod.os, "lstat", flaky)
+    KillSwitch(f).engage("leg_failure")
+    monkeypatch.setattr(ks_mod.os, "lstat", real)
+    assert os.path.lexists(f)
+    assert KillSwitch(f).reason() == "leg_failure"
+
+
+def test_engage_never_silent_noop_when_lstat_always_fails(tmp_path, monkeypatch):
+    f = tmp_path / "KILL"
+    real = os.lstat
+
+    def boom(*_a, **_k):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(ks_mod.os, "lstat", boom)
+    KillSwitch(f).engage("x")  # may write or raise, but must not silently skip
+    monkeypatch.setattr(ks_mod.os, "lstat", real)
+    assert os.path.lexists(f)
+
+
+def test_is_engaged_fails_closed_when_ancestor_scan_raises(tmp_path, monkeypatch):
+    def boom(self, *_a, **_k):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(ks_mod.Path, "exists", boom)
+    assert KillSwitch(tmp_path / "nope" / "KILL").is_engaged()
+
+
+def test_fsync_dir_called_after_replace_on_posix(tmp_path, monkeypatch):
+    order = []
+    real_replace = os.replace
+
+    def rep(a, b):
+        order.append("replace")
+        real_replace(a, b)
+
+    monkeypatch.setattr(ks_mod.os, "replace", rep)
+    monkeypatch.setattr(ks_mod, "_fsync_dir", lambda p: order.append(("fsync_dir", p)))
+    KillSwitch(tmp_path / "KILL").engage("x")
+    assert order == ["replace", ("fsync_dir", tmp_path)]
+
+
+def test_fsync_dir_helper_fsyncs_parent_on_posix(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(ks_mod.os, "name", "posix")
+    monkeypatch.setattr(ks_mod.os, "open", lambda p, flags: seen.append(("open", p)) or 99)
+    monkeypatch.setattr(ks_mod.os, "fsync", lambda fd: seen.append(("fsync", fd)))
+    monkeypatch.setattr(ks_mod.os, "close", lambda fd: seen.append(("close", fd)))
+    ks_mod._fsync_dir(tmp_path)
+    assert seen == [("open", tmp_path), ("fsync", 99), ("close", 99)]
+
+
+def test_fsync_dir_helper_skipped_on_nt(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(ks_mod.os, "name", "nt")
+    monkeypatch.setattr(ks_mod.os, "open", lambda *a, **k: seen.append("open") or 99)
+    ks_mod._fsync_dir(tmp_path)
+    assert seen == []
+
+
+def test_fsync_dir_helper_swallows_oserror(tmp_path, monkeypatch):
+    def boom(*_a, **_k):
+        raise OSError("nope")
+
+    monkeypatch.setattr(ks_mod.os, "name", "posix")
+    monkeypatch.setattr(ks_mod.os, "open", boom)
+    ks_mod._fsync_dir(tmp_path)  # must not raise
+
+
+def test_engage_logs_each_attempt_at_warning(tmp_path, caplog):
+    f = tmp_path / "KILL"
+    ks = KillSwitch(f)
+    with caplog.at_level("WARNING", logger="trader.risk.killswitch"):
+        ks.engage("leg_failure")
+        ks.engage("manual")
+    recs = [r for r in caplog.records if r.name == "trader.risk.killswitch"]
+    assert len(recs) == 2
+    assert all(r.levelname == "WARNING" for r in recs)
+    assert "leg_failure" in recs[0].getMessage() and "already_engaged=False" in recs[0].getMessage()
+    assert "manual" in recs[1].getMessage() and "already_engaged=True" in recs[1].getMessage()
+    assert ks.reason() == "leg_failure"  # first reason still wins
+
+
+def test_reason_long_multibyte_file_not_reduced_to_engaged(tmp_path):
+    f = tmp_path / "KILL"
+    f.write_text("é" * 100_000, encoding="utf-8")  # read cut lands mid-character
+    assert KillSwitch(f).reason() == "é" * 500
+
+
+def test_owner_clear_documents_directory_flag():
+    assert "directory" in (KillSwitch.owner_clear.__doc__ or "").lower()
